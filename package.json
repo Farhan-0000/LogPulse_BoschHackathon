@@ -2,10 +2,10 @@
   "name": "logpulse-workspace",
   "private": true,
   "workspaces": [
-    "ui"
+    "frontend"
   ],
   "scripts": {
-    "dev": "npm --workspace=ui run dev",
-    "build": "npm --workspace=ui run build"
+    "dev": "npm --workspace=frontend run dev",
+    "build": "npm --workspace=frontend run build"
   }
 }
