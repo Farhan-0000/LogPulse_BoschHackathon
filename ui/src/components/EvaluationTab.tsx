@@ -57,7 +57,7 @@ export const EvaluationTab: React.FC<Props> = ({ evalReport, onReRunEval }) => {
       <div className="rounded-xl border border-slate-800 bg-slate-900/90 p-4 flex flex-wrap items-center justify-between gap-3">
         <div>
           <h3 className="text-sm font-bold text-white">
-            Comparative Baseline & Quantization Ablation (`scripts/run_eval.py`)
+            Saved Built-In Scenario Benchmark
           </h3>
           <p className="text-xs text-slate-400 mt-0.5">
             Evaluated across {evalReport.total_log_lines_parsed.toLocaleString()}{" "}
@@ -74,7 +74,7 @@ export const EvaluationTab: React.FC<Props> = ({ evalReport, onReRunEval }) => {
           className="inline-flex items-center gap-1.5 rounded-lg border border-cyan-500/50 bg-cyan-500/15 px-3 py-1.5 text-xs font-bold text-cyan-200 hover:bg-cyan-500/25 disabled:opacity-50"
         >
           <RefreshCw className={`h-3.5 w-3.5 ${running ? "animate-spin" : ""}`} />
-          {running ? "Running CLI Benchmark..." : "Re-Run Evaluation"}
+          {running ? "Loading Saved Report..." : "Refresh Saved Report"}
         </button>
       </div>
 

@@ -1,0 +1,23 @@
+{
+  "dataset": "LogHub OpenStack abnormal (held-out labels)",
+  "training_datasets": [
+    "openstack_normal1.log",
+    "openstack_normal2.log"
+  ],
+  "label_leakage": false,
+  "events": 18434,
+  "normal_training_events": 189386,
+  "windows": 138,
+  "window_max_seconds": 60.0,
+  "ground_truth_windows": 7,
+  "predicted_windows": 0,
+  "true_positives": 0,
+  "false_positives": 0,
+  "false_negatives": 7,
+  "precision": 0.0,
+  "recall": 0.0,
+  "f1": 0.0,
+  "early_warning_findings": 0,
+  "threshold": 0.45,
+  "evidence_examples": []
+}

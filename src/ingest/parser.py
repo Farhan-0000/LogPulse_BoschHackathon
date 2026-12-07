@@ -11,7 +11,9 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
+import csv
 import hashlib
+from itertools import chain
 import json
 import math
 import re
@@ -112,7 +114,63 @@ class ParserAgent:
         events: list[NormalizedLogEvent] = []
         fallback_ts = datetime(2026, 12, 7, 10, 0, 0, tzinfo=timezone.utc)
 
-        for idx, raw_line in enumerate(lines):
+        # Small CSV log exports (including AIOpsArena's timestamp/cmdb_id/message
+        # schema) are supported alongside line-oriented formats. Raw CSV remains
+        # untouched; this only creates normalized in-memory events.
+        iterator = iter(lines)
+        first_line = next(iterator, None)
+        first_content = first_line or ""
+        if first_content and "," in first_content:
+            try:
+                headers = next(csv.reader([first_content.lstrip("\ufeff")]))
+            except csv.Error:
+                headers = []
+            normalized_headers = {header.strip().lower() for header in headers}
+            if {"timestamp", "cmdb_id", "message"}.issubset(normalized_headers):
+                reader = csv.DictReader(chain((first_content.lstrip("\ufeff"),), iterator))
+                for idx, row in enumerate(reader):
+                    row = {str(key).strip().lower(): (value or "") for key, value in row.items() if key}
+                    msg = row.get("message", "").strip()
+                    if not msg:
+                        continue
+                    cmdb_id = row.get("cmdb_id", "unknown-service").strip()
+                    service = re.sub(r"-\d+$", "", cmdb_id) or "unknown-service"
+                    timestamp_raw = row.get("date") or row.get("timestamp") or ""
+                    try:
+                        if timestamp_raw and not timestamp_raw.replace(".", "", 1).isdigit():
+                            ts = datetime.fromisoformat(timestamp_raw.replace("Z", "+00:00"))
+                            if ts.tzinfo is None:
+                                ts = ts.replace(tzinfo=timezone.utc)
+                        else:
+                            epoch = float(timestamp_raw)
+                            if epoch > 1e14:
+                                epoch /= 1e6
+                            elif epoch > 1e11:
+                                epoch /= 1e3
+                            ts = datetime.fromtimestamp(epoch, tz=timezone.utc)
+                    except (ValueError, OverflowError, OSError):
+                        ts = fallback_ts + timedelta(seconds=idx * 2)
+                    severity: SeverityLevel = "INFO"
+                    if re.search(r"\b(error|exception|failed|failure|timeout|timed out|unavailable)\b", msg, re.I):
+                        severity = "ERROR"
+                    elif re.search(r"\b(warn|warning|retry|slow)\b", msg, re.I):
+                        severity = "WARN"
+                    tpl_id, tpl_text = mine_template(msg)
+                    events.append(NormalizedLogEvent(
+                        log_id=row.get("log_id") or f"{source_prefix}-{idx + 1:05d}",
+                        timestamp=ts,
+                        service=service,
+                        component=cmdb_id or service,
+                        severity=severity,
+                        error_code=None,
+                        template_id=tpl_id,
+                        template_text=tpl_text,
+                        raw_message=msg,
+                        trace_id=(row.get("trace_id") or None),
+                    ))
+                return events
+
+        for idx, raw_line in enumerate(chain((first_line,), iterator) if first_line is not None else ()):
             line = raw_line.strip()
             if not line or line.startswith("#"):
                 continue
@@ -210,9 +268,16 @@ class ParserAgent:
             if context:
                 event.trace_id = context.group("context")
             if response:
+                status = int(response.group("status"))
                 event.latency_ms = round(float(response.group("seconds")) * 1000.0, 3)
-                if int(response.group("status")) >= 400 and not event.error_code:
-                    event.error_code = f"HTTP_{response.group('status')}"
+                if status >= 500:
+                    # Nova often logs failed API responses at INFO. Normalize HTTP
+                    # failures into severity so window features and the detector see them.
+                    event.severity = "ERROR"
+                elif status >= 400 and event.severity == "INFO":
+                    event.severity = "WARN"
+                if status >= 400 and not event.error_code:
+                    event.error_code = f"HTTP_{status}"
             return event
 
         m_bgl = _BGL_LOG_RE.match(line)

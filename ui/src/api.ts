@@ -2,6 +2,10 @@ import {
   AdvisorQueryResponse,
   DashboardSnapshot,
   EvaluationReport,
+  AnomalyFindingReport,
+  PipelineOverview,
+  PipelineSeries,
+  AnomalyFindingRecord,
 } from "./types";
 
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
@@ -51,4 +55,10 @@ export const api = {
   getEvaluation: () => requestJson<EvaluationReport>("/api/eval"),
   runEvaluation: () =>
     requestJson<EvaluationReport>("/api/eval/run", { method: "POST" }),
+  getAnomalyFindings: () => requestJson<AnomalyFindingReport>("/api/anomaly-findings"),
+  getPipelineOverview: () => requestJson<PipelineOverview>("/api/pipeline/overview"),
+  getPipelineSeries: (dataset: string, scenario: string, service?: string) => requestJson<PipelineSeries>(
+    `/api/pipeline/timeseries?dataset=${encodeURIComponent(dataset)}&scenario=${encodeURIComponent(scenario)}${service ? `&service=${encodeURIComponent(service)}` : ""}`
+  ),
+  getFinding: (id: string) => requestJson<AnomalyFindingRecord>(`/api/pipeline/findings/${encodeURIComponent(id)}`),
 };

@@ -228,3 +228,64 @@ export interface EvaluationReport {
   onnx_size_reduction_pct: number;
   key_findings: string[];
 }
+
+export interface AnomalyFindingRecord {
+  anomaly_id: string;
+  dataset: string;
+  scenario: string;
+  service: string;
+  component?: string | null;
+  window_start: string;
+  category: string;
+  severity: "HIGH" | "MEDIUM" | "LOW";
+  anomaly_score: number;
+  contributing_features: string[];
+  explanation: string;
+  detectors: Record<string, unknown>;
+  window_end?: string;
+  window_count?: number;
+  time_window?: { start: string; end: string };
+  entity_ids?: string[];
+  baseline_vs_observed?: Record<string, unknown>;
+  supporting_logs?: Array<{ log_id?: string; message?: string }>;
+  source_record_ids?: string[];
+  trace_ids?: string[];
+  detector_results?: Array<Record<string, unknown>>;
+  supporting_log_ids?: string | null;
+}
+
+export interface AnomalyFindingReport {
+  generated_at: string | null;
+  findings: AnomalyFindingRecord[];
+  counts: { total: number; high: number; medium: number; low: number };
+  message?: string;
+}
+
+export interface PipelineDataset {
+  dataset: string; scenario: string; records: number; services: number; entities: number;
+  start: string | null; end: string | null; features: string[]; columns: string[];
+  missingness: Record<string, number>;
+}
+export interface PipelineModel {
+  dataset: string; scenario: string; run_id: string; trained_at: string; status: string;
+  rows: number; features: number; feature_columns: string[]; configuration: Record<string, unknown>;
+  threshold: number | null; threshold_source: string | null; training_seconds: number | null; artifact_path: string;
+}
+export interface PipelineOverview {
+  datasets: PipelineDataset[];
+  findings: { total: number; high: number; medium: number; low: number; affected_services: number; affected_entities: number; generated_at: string | null };
+  models: PipelineModel[];
+  training: { trained: boolean; active: boolean; last_completed: string | null };
+  evaluation: { detector_comparison_macro_average?: Record<string, Record<string, number>>; datasets?: PipelineScenarioEvaluation[]; training_performed?: boolean } | null;
+  feature_dictionary: string | null;
+}
+export interface PipelineScenarioEvaluation {
+  dataset: string; scenario: string; test_rows: number; positive_labels: number; evaluation_unit: string;
+  metrics: Record<string, { precision: number; recall: number; f1: number; accuracy: number; false_positive_rate: number; true_positives: number; false_positives: number; true_negatives: number; false_negatives: number; confusion_matrix: { tn: number; fp: number; fn: number; tp: number } }>;
+  split_limitations?: Record<string, unknown>;
+}
+export interface PipelineMetric { key: string; label: string; unit: string }
+export interface PipelineSeries {
+  dataset: string; scenario: string; service: string | null; services: string[]; metrics: PipelineMetric[];
+  records: Array<Record<string, string | number | boolean | null> & { anomalous: boolean }>;
+}

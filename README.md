@@ -88,8 +88,46 @@ Evaluated across **3,096 attributed multi-service log lines** (`80` sliding wind
 
 ---
 
+These results cover the bundled scenario benchmark. A separate check against the labeled OpenStack abnormal slice currently detects **0 of 7 labeled windows**; see `data/processed/openstack_anomaly_eval_refactor.json`. Treat the synthetic benchmark and OpenStack slice as separate validation results.
+
 ## 4. Drop-In Organizer Dataset Support
-Drop any `.log`, `.jsonl`, or `.txt` file from the organizer repository into `data/raw_slices/` (or use the **Paste / Upload `.log`** button in Tab 1). `ParserAgent` automatically detects OpenStack, HDFS, BGL, Syslog, and JSONL formats and indexes them into the 5-agent scrubber timeline.
+`ParserAgent` supports OpenStack, HDFS, BGL, ISO/syslog, JSONL, and CSV log rows with `timestamp`, `cmdb_id`, and `message` columns. In Tab 1, paste logs or upload a `.log`, `.txt`, `.jsonl`, or `.csv` file up to 5 MB. Uploaded input is analyzed through the same scrubber pipeline; a derived JSON snapshot and evidence-backed findings are saved to `data/processed/uploads/`. Raw upload contents are not persisted, and bundled source datasets remain unchanged.
+
+### Feature Windows (AIOpsArena + OpenStack)
+Build configurable window features and a source/unit/aggregation dictionary (default: one-minute windows grouped by service):
+
+```powershell
+python scripts/build_feature_windows.py --dataset all --window-seconds 60 --group-by service
+python -m pytest -q tests/test_feature_engineering.py
+```
+
+Outputs are isolated in `data/processed/features/`: separate AIOpsArena logs/metrics/traces and combined Parquet tables per case, an OpenStack Parquet table, `feature_dictionary.json`, and `build_summary.json`. The feature job does not read ground-truth labels and does not compute rolling features.
+
+### Chronological Training / Evaluation Splits
+After inspecting the generated feature tables, prepare chronological split files and separate label sidecars:
+
+```powershell
+python scripts/prepare_training_splits.py --min-baseline-minutes 30
+python -m pytest -q tests/test_training_splits.py tests/test_feature_engineering.py
+```
+
+Outputs are in `data/processed/splits/`, with timestamp boundaries, duplicate checks, fault mapping, coverage, and limitations in `preparation_report.json`. Labels stay out of feature Parquet files. The current report flags AIOpsArena Case 2's 22-minute clean baseline and OpenStack's source-date ordering; inspect these limitations before using the splits for training or evaluation.
+
+### Explicit Detector Preparation, Training, and Evaluation
+These commands are terminal-controlled. Preparation validates inputs without training; training only starts when the explicit `training.train` command runs. Training runs use CPU, show stage/record progress, and save to unique directories under `models/anomaly/`. Evaluation loads a saved run and writes test metrics, predictions, and evidence findings under `data/processed/training/`.
+
+```powershell
+python -m training.prepare --dataset all
+python -m training.train --dataset openstack
+python -m training.train --dataset aiopsarena
+python -m training.train --dataset all
+python -m training.evaluate --dataset all
+```
+
+`training.prepare` exits nonzero when the Phase 4 report contains readiness limitations. Training remains an explicit choice, but evaluation reports those same caveats. The API only reads `findings_latest.json`; it never starts preparation, training, or evaluation on startup.
+
+### Anomaly Dashboard
+The **Anomaly Findings** tab reads the saved Phase 3–6 artifacts through read-only `/api/pipeline/*` endpoints. It includes selectable AIOpsArena/OpenStack feature windows, per-service trends with prior-window medians, finding filters and evidence details, saved model metadata, and held-out detector comparisons. Refreshing the dashboard does not train or evaluate models. The compatibility benchmark refresh only reads its saved report; all training is controlled through the terminal pipeline. Training status is reported from saved model artifacts and the `.training.lock` marker used by the explicit training command.
 
 ### OpenStack CSV Export
 The bundled LogHub OpenStack `normal1`, `normal2`, and `abnormal` traces can be normalized into one spreadsheet-ready CSV. The export includes parsed timestamps, Nova service/component/severity, request/tenant/user/instance IDs, HTTP method/path/status/response size, latency, templates, and an `anomalous_instance` label from `anomaly_labels.txt`:

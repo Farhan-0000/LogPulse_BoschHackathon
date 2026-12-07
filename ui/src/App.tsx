@@ -1,17 +1,19 @@
 import React, { useEffect, useState } from "react";
-import { Activity, BarChart3, Cpu, Shield } from "lucide-react";
+import { Activity, BarChart3, Cpu, Shield, AlertTriangle } from "lucide-react";
 import { api } from "./api";
-import { DashboardSnapshot, EvaluationReport } from "./types";
+import { DashboardSnapshot, EvaluationReport, AnomalyFindingReport } from "./types";
 import { LiveOpsTab } from "./components/LiveOpsTab";
 import { TelemetryTab } from "./components/TelemetryTab";
 import { EvaluationTab } from "./components/EvaluationTab";
+import { AnomalyFindingsTab } from "./components/AnomalyFindingsTab";
 
-type ActiveTab = "live" | "telemetry" | "eval";
+type ActiveTab = "live" | "telemetry" | "eval" | "anomalies";
 
 export const App: React.FC = () => {
   const [activeTab, setActiveTab] = useState<ActiveTab>("live");
   const [snapshot, setSnapshot] = useState<DashboardSnapshot | null>(null);
   const [evalReport, setEvalReport] = useState<EvaluationReport | null>(null);
+  const [anomalyReport, setAnomalyReport] = useState<AnomalyFindingReport | null>(null);
   const [autoPlay, setAutoPlay] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -24,6 +26,7 @@ export const App: React.FC = () => {
       .getEvaluation()
       .then(setEvalReport)
       .catch(() => null);
+    api.getAnomalyFindings().then(setAnomalyReport).catch(() => null);
   }, []);
 
   useEffect(() => {
@@ -97,6 +100,9 @@ export const App: React.FC = () => {
               <BarChart3 className="h-3.5 w-3.5" />
               3. Benchmarks & Ablations
             </button>
+            <button onClick={() => setActiveTab("anomalies")} className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${activeTab === "anomalies" ? "bg-cyan-600 text-white shadow" : "text-slate-300 hover:text-white"}`}>
+              <AlertTriangle className="h-3.5 w-3.5" /> 4. Anomaly Findings
+            </button>
           </nav>
         </div>
       </header>
@@ -145,7 +151,7 @@ export const App: React.FC = () => {
               api.toggleSettings({ use_int8_onnx: val }).then(setSnapshot)
             }
           />
-        ) : (
+        ) : activeTab === "eval" ? (
           <EvaluationTab
             evalReport={evalReport}
             onReRunEval={async () => {
@@ -153,6 +159,8 @@ export const App: React.FC = () => {
               setEvalReport(rep);
             }}
           />
+        ) : (
+          <AnomalyFindingsTab report={anomalyReport} onRefresh={async () => setAnomalyReport(await api.getAnomalyFindings())} />
         )}
       </main>
     </div>

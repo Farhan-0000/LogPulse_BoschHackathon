@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import json
 import time
+import re
+import uuid
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
@@ -25,11 +27,12 @@ from src.schemas import (
     ScenarioMeta,
 )
 from src.telemetry.tracker import TelemetryTracker
+from src.api.pipeline import router as pipeline_router
 
 
 class CustomLogUploadRequest(BaseModel):
     title: str = Field(default="Custom Uploaded Log Slice", max_length=120)
-    raw_text: str = Field(min_length=10)
+    raw_text: str = Field(min_length=10, max_length=5_000_000)
 
 
 class RuntimeToggleRequest(BaseModel):
@@ -87,7 +90,7 @@ class LogPulseRuntime:
 
     def ingest_uploaded_logs(self, title: str, raw_text: str) -> DashboardSnapshot:
         lines = raw_text.splitlines()
-        sid = f"uploaded_{int(time.time()) % 100000}"
+        sid = f"uploaded_{uuid.uuid4().hex[:12]}"
         events = self.orchestrator.parser.parse_lines(lines, source_prefix="UPLD")
         if not events:
             raise ValueError("No valid log lines found in uploaded payload.")
@@ -113,7 +116,27 @@ class LogPulseRuntime:
             events_by_step=events_by_step,
             ground_truth_anomalous_steps=gt,
         )
-        return self.select_scenario(sid, initial_step=len(windows_by_step) - 1)
+        snapshot = self.select_scenario(sid, initial_step=len(windows_by_step) - 1)
+        # Keep an auditable, derived result for the demo/operator. Raw input remains
+        # in memory only and is never written over source datasets.
+        report_dir = ROOT_DIR / "data" / "processed" / "uploads"
+        report_dir.mkdir(parents=True, exist_ok=True)
+        safe_title = re.sub(r"[^a-zA-Z0-9_-]+", "_", title).strip("_")[:60] or "log_upload"
+        report = {
+            "analysis_id": sid,
+            "title": title,
+            "created_at": snapshot.window_timestamp.isoformat(),
+            "source": "operator_upload",
+            "raw_input_persisted": False,
+            "parsed_events": len(events),
+            "window_count": len(windows_by_step),
+            "anomaly_findings": [finding.model_dump(mode="json") for step in range(len(windows_by_step))
+                                  for finding in self.orchestrator.anomaly_agent.evaluate_step(windows_by_step[step])
+                                  if finding.is_anomalous],
+            "current_snapshot": snapshot.model_dump(mode="json"),
+        }
+        (report_dir / f"{safe_title}_{sid}.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+        return snapshot
 
     def build_snapshot(self) -> DashboardSnapshot:
         scen = self.scenarios[self.current_scenario_id]
@@ -178,6 +201,7 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+app.include_router(pipeline_router)
 
 
 @app.get("/api/health")
@@ -253,16 +277,24 @@ def ask_advisor(req: AdvisorQueryRequest) -> AdvisorQueryResponse:
 @app.get("/api/eval", response_model=EvaluationReport)
 def get_eval_report() -> EvaluationReport:
     if not settings.eval_results_path.exists():
-        from scripts.run_eval import run_full_evaluation
-        return run_full_evaluation()
+        raise HTTPException(status_code=404, detail="No legacy benchmark report is saved. Use the saved Phase 6 evaluation report.")
     raw = json.loads(settings.eval_results_path.read_text(encoding="utf-8"))
     return EvaluationReport.model_validate(raw)
 
 
 @app.post("/api/eval/run", response_model=EvaluationReport)
 def trigger_eval_report() -> EvaluationReport:
-    from scripts.run_eval import run_full_evaluation
-    return run_full_evaluation()
+    """Compatibility refresh endpoint; reads the saved report and never trains."""
+    return get_eval_report()
+
+
+@app.get("/api/anomaly-findings")
+def get_anomaly_findings() -> dict:
+    """Read the latest explicitly generated anomaly results; never train at startup."""
+    path = ROOT_DIR / "data" / "processed" / "training" / "findings_latest.json"
+    if not path.exists():
+        return {"generated_at": None, "findings": [], "counts": {"total": 0, "high": 0, "medium": 0, "low": 0}, "message": "Run python -m training.evaluate after training to generate findings."}
+    return json.loads(path.read_text(encoding="utf-8"))
 
 
 # Serve production React build directly from FastAPI if ui/dist exists

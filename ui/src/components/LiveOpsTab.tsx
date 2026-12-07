@@ -49,6 +49,7 @@ export const LiveOpsTab: React.FC<Props> = ({
   const [showUpload, setShowUpload] = useState(false);
   const [uploadTitle, setUploadTitle] = useState("Organizer Log Slice");
   const [uploadText, setUploadText] = useState("");
+  const [uploadError, setUploadError] = useState<string | null>(null);
 
   const { prediction, correlation, anomalies, recommendations, recent_logs } =
     snapshot;
@@ -76,9 +77,14 @@ export const LiveOpsTab: React.FC<Props> = ({
   const handleUploadSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!uploadText.trim()) return;
-    await onUploadLogs(uploadTitle, uploadText);
-    setShowUpload(false);
-    setUploadText("");
+    setUploadError(null);
+    try {
+      await onUploadLogs(uploadTitle, uploadText);
+      setShowUpload(false);
+      setUploadText("");
+    } catch (error) {
+      setUploadError(error instanceof Error ? error.message : String(error));
+    }
   };
 
   const anomalousCount = anomalies.filter((a) => a.is_anomalous).length;
@@ -163,6 +169,25 @@ export const LiveOpsTab: React.FC<Props> = ({
                 Supports OpenStack, HDFS, BGL, Syslog, or JSONL lines
               </span>
             </div>
+            <label className="block text-[11px] text-slate-400">
+              Choose a local log or CSV file (up to 5 MB)
+              <input
+                type="file"
+                accept=".log,.txt,.jsonl,.csv"
+                className="mt-1 block w-full text-xs text-slate-300 file:mr-3 file:rounded file:border-0 file:bg-slate-800 file:px-3 file:py-1.5 file:text-xs file:text-cyan-200"
+                onChange={async (event) => {
+                  const file = event.target.files?.[0];
+                  if (!file) return;
+                  if (file.size > 5_000_000) {
+                    setUploadError("Files must be 5 MB or smaller.");
+                    return;
+                  }
+                  setUploadTitle(file.name);
+                  setUploadText(await file.text());
+                  setUploadError(null);
+                }}
+              />
+            </label>
             <textarea
               rows={4}
               value={uploadText}
@@ -170,6 +195,9 @@ export const LiveOpsTab: React.FC<Props> = ({
               placeholder="Paste raw historical application or infrastructure log lines here..."
               className="w-full rounded border border-slate-700 bg-slate-900 p-2 font-mono text-xs text-slate-200"
             />
+            {uploadError && (
+              <p className="text-xs text-rose-300" role="alert">{uploadError}</p>
+            )}
             <div className="flex justify-end gap-2">
               <button
                 type="button"
