@@ -1,0 +1,102 @@
+# Service Dependency & Metadata Registry (OpenStack + Connected Mobility / IoT Gateway Topology)
+services:
+  api-gateway:
+    environment: prod-in-south
+    version: v2.14.2
+    tier: 1
+    max_latency_sla_ms: 180
+    upstream:
+      - auth-keycloak
+      - nova-compute
+      - telemetry-ingest
+    downstream: []
+
+  auth-keycloak:
+    environment: prod-in-south
+    version: v24.0.3
+    tier: 1
+    max_latency_sla_ms: 120
+    upstream:
+      - redis-session-cache
+      - postgres-state-db
+    downstream:
+      - api-gateway
+
+  nova-api:
+    environment: prod-in-south
+    version: v28.1.0-openstack
+    tier: 1
+    max_latency_sla_ms: 250
+    upstream:
+      - nova-scheduler
+      - nova-compute
+      - postgres-state-db
+    downstream:
+      - api-gateway
+
+  nova-scheduler:
+    environment: prod-in-south
+    version: v28.1.0-openstack
+    tier: 1
+    max_latency_sla_ms: 200
+    upstream:
+      - postgres-state-db
+    downstream:
+      - nova-api
+      - nova-compute
+
+  nova-compute:
+    environment: prod-in-south
+    version: v28.1.0-openstack
+    tier: 1
+    max_latency_sla_ms: 250
+    upstream:
+      - postgres-state-db
+      - neutron-network
+      - nova-scheduler
+    downstream:
+      - api-gateway
+      - nova-api
+
+  telemetry-ingest:
+    environment: prod-in-south
+    version: v3.8.1-iot
+    tier: 2
+    max_latency_sla_ms: 150
+    upstream:
+      - redis-session-cache
+      - postgres-state-db
+    downstream:
+      - api-gateway
+
+  neutron-network:
+    environment: prod-in-south
+    version: v23.1.0-openstack
+    tier: 2
+    max_latency_sla_ms: 140
+    upstream:
+      - postgres-state-db
+    downstream:
+      - nova-compute
+
+  redis-session-cache:
+    environment: prod-in-south
+    version: v7.2.4
+    tier: 0
+    max_latency_sla_ms: 25
+    upstream: []
+    downstream:
+      - auth-keycloak
+      - telemetry-ingest
+
+  postgres-state-db:
+    environment: prod-in-south
+    version: v16.3-ha
+    tier: 0
+    max_latency_sla_ms: 60
+    upstream: []
+    downstream:
+      - auth-keycloak
+      - nova-compute
+      - telemetry-ingest
+      - neutron-network

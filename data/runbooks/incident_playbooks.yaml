@@ -1,0 +1,90 @@
+# Grounded SRE & Industrial Microservice Remediation Runbooks (Hybrid BM25 + Vector Corpus)
+runbooks:
+  - runbook_id: RB-DB-POOL-01
+    title: Connection Pool Exhaustion & Lock Contention Recovery
+    keywords:
+      - postgres-state-db
+      - connection pool exhausted
+      - deadlock
+      - timeout acquiring connection
+      - SQLSTATE
+      - cascading 503
+    action_type: flush_queue_or_pool
+    command_hint: "pg_terminate_backend(idle_in_tx > 60s) && pgbouncer RELOAD pool_size=120"
+    expected_impact: "Clears stalled transactions on postgres-state-db and restores downstream nova-compute/api-gateway latency within 2–4 min without dropping active writes."
+    estimated_recovery_min: 3
+    base_confidence: 0.89
+
+  - runbook_id: RB-MEM-OOM-02
+    title: Monotonic Heap / Memory Leak Pre-OOM Drain & Rolling Restart
+    keywords:
+      - nova-compute
+      - telemetry-ingest
+      - memory saturation
+      - OOM
+      - heap allocation
+      - GC pause
+      - RSS creep
+    action_type: graceful_restart
+    command_hint: "drain-worker --grace-period=45s && systemctl reload-or-restart service"
+    expected_impact: "Drains in-flight worker tasks before Linux OOM-killer terminates process abruptly; reclaims leaked RSS memory cleanly."
+    estimated_recovery_min: 4
+    base_confidence: 0.86
+
+  - runbook_id: RB-ERR-STORM-03
+    title: Escalating Storage / Block I/O Error Storm Quarantine & Scale-Out
+    keywords:
+      - HDFS
+      - PacketResponder
+      - IOException
+      - block_id
+      - error_spike
+      - write pipeline failed
+      - retry storm
+    action_type: scale_replicas
+    command_hint: "cordon degraded-worker-node && scale stateless-ingest-replicas +2"
+    expected_impact: "Isolates failing block/compute worker and redistributes write pipeline load before retry storms saturate upstream queues."
+    estimated_recovery_min: 5
+    base_confidence: 0.84
+
+  - runbook_id: RB-LATENCY-CB-04
+    title: Upstream Latency Degradation Circuit-Breaker & Cache Fallback
+    keywords:
+      - latency_drift
+      - response time spike
+      - gateway timeout
+      - SLA breach
+      - redis-session-cache
+      - auth-keycloak
+    action_type: trip_circuit_breaker
+    command_hint: "envoy-ctl circuit-breaker --upstream=degraded-svc --timeout=800ms --enable-stale-cache"
+    expected_impact: "Caps tail p95 latency propagation at api-gateway and sheds retry pressure on slow upstream dependency."
+    estimated_recovery_min: 2
+    base_confidence: 0.87
+
+  - runbook_id: RB-ROLLBACK-05
+    title: Post-Deploy Rare Exception Burst Canary Rollback
+    keywords:
+      - rare_template_burst
+      - KeyError
+      - NullPointerException
+      - schema mismatch
+      - repeated crash loop
+    action_type: rollback_version
+    command_hint: "release-ctl rollback --to-last-stable --verify-health"
+    expected_impact: "Reverts faulty release artifact introducing novel exception templates while preserving stateful storage."
+    estimated_recovery_min: 6
+    base_confidence: 0.74
+
+  - runbook_id: RB-BENIGN-06
+    title: Scheduled Batch / Benign Traffic Burst — Observe Without Action
+    keywords:
+      - benign_spike_suppressed
+      - scheduled batch
+      - normal template entropy
+      - high throughput healthy error ratio
+    action_type: inspect_only
+    command_hint: "no-op (continue passive telemetry observation)"
+    expected_impact: "Prevents unnecessary restarts or alert fatigue during normal high-throughput batch workloads."
+    estimated_recovery_min: 1
+    base_confidence: 0.94

@@ -1,0 +1,15 @@
+services:
+  logpulse-edge:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.edge
+    container_name: logpulse-edge
+    ports:
+      - "8000:8000"
+    environment:
+      - AIR_GAP_MODE=true
+      - USE_INT8_ONNX=true
+      - ONNX_INTRA_OP_THREADS=2
+    cpus: 1.0
+    mem_limit: 512m
+    memswap_limit: 512m

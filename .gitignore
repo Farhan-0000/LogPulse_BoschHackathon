@@ -1,0 +1,28 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.env
+data/logpulse.db*
+data/qdrant_local/
+node_modules/
+ui/node_modules/
+ui/dist/
+*.log.tmp
+
+# Local workspace extras
+Linkden_learning/
+study papers/
+node_modules/
+# Downloaded/generated benchmark datasets
+data/raw_slices/OpenStack/openstack_normal1.log
+data/raw_slices/OpenStack/openstack_normal2.log
+data/processed/*.csv
+data/logpulse.db
+data/logpulse.db-*
+ui/tsconfig.tsbuildinfo
+
+data/raw_slices/BGL/BGL.log

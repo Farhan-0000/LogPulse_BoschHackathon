@@ -1,0 +1,66 @@
+{
+  "generated_at": "2026-12-07T09:23:02.917165Z",
+  "datasets_evaluated": [
+    "LogHub OpenStack + PostgreSQL/Envoy Telemetry Slice",
+    "LogHub OpenStack Nova Hypervisor Slice",
+    "LogHub HDFS DataNode / PacketResponder Slice",
+    "Redis / Keycloak / Envoy Gateway Telemetry Slice",
+    "High-Throughput Scheduled Batch Replay"
+  ],
+  "total_windows_evaluated": 80,
+  "total_log_lines_parsed": 3096,
+  "ablation_rows": [
+    {
+      "model_name": "Baseline A: Static 3σ Volume & Thresholds",
+      "precision": 0.867,
+      "recall": 0.886,
+      "f1_score": 0.876,
+      "benign_spike_fpr": 1.0,
+      "avg_lead_time_min": 8.8,
+      "p50_latency_ms": 0.01,
+      "p95_latency_ms": 0.01,
+      "model_size_kb": 1.2
+    },
+    {
+      "model_name": "Baseline B: Uncorrelated Isolation Forest",
+      "precision": 0.478,
+      "recall": 0.75,
+      "f1_score": 0.584,
+      "benign_spike_fpr": 1.0,
+      "avg_lead_time_min": 7.5,
+      "p50_latency_ms": 11.0,
+      "p95_latency_ms": 13.66,
+      "model_size_kb": 148.0
+    },
+    {
+      "model_name": "LogPulse 5-Agent Pipeline (ONNX FP32)",
+      "precision": 1.0,
+      "recall": 0.977,
+      "f1_score": 0.989,
+      "benign_spike_fpr": 0.0,
+      "avg_lead_time_min": 9.8,
+      "p50_latency_ms": 19.09,
+      "p95_latency_ms": 23.25,
+      "model_size_kb": 5.23
+    },
+    {
+      "model_name": "LogPulse 5-Agent Pipeline (ONNX INT8)",
+      "precision": 1.0,
+      "recall": 0.977,
+      "f1_score": 0.989,
+      "benign_spike_fpr": 0.0,
+      "avg_lead_time_min": 9.8,
+      "p50_latency_ms": 18.72,
+      "p95_latency_ms": 21.21,
+      "model_size_kb": 2.29
+    }
+  ],
+  "onnx_speedup_pct": 4.5,
+  "onnx_size_reduction_pct": 56.2,
+  "key_findings": [
+    "LogPulse INT8 achieves F1=0.989 vs 0.876 on Static 3σ Thresholds (+11.3 pts).",
+    "Benign Batch Burst False Positive Rate drops from 100% (Static 3σ) to 0% via Drain template-entropy gating.",
+    "Average early-warning lead-time reaches 9.8 minutes before terminal service outage (vs 8.8 min static).",
+    "INT8 ONNX quantization shrinks failure predictor weights by 56.2% (5.23 KB -> 2.29 KB) with zero F1 degradation and p95=21.21 ms."
+  ]
+}

@@ -1,0 +1,11 @@
+{
+  "name": "logpulse-workspace",
+  "private": true,
+  "workspaces": [
+    "ui"
+  ],
+  "scripts": {
+    "dev": "npm --workspace=ui run dev",
+    "build": "npm --workspace=ui run build"
+  }
+}

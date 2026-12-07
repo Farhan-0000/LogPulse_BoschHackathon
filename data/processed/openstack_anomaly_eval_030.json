@@ -1,0 +1,251 @@
+{
+  "dataset": "LogHub OpenStack abnormal (held-out labels)",
+  "training_datasets": [
+    "openstack_normal1.log",
+    "openstack_normal2.log"
+  ],
+  "label_leakage": false,
+  "events": 18434,
+  "normal_training_events": 189386,
+  "windows": 138,
+  "window_max_seconds": 60.0,
+  "ground_truth_windows": 7,
+  "predicted_windows": 64,
+  "true_positives": 1,
+  "false_positives": 63,
+  "false_negatives": 6,
+  "precision": 0.0156,
+  "recall": 0.1429,
+  "f1": 0.0282,
+  "early_warning_findings": 64,
+  "threshold": 0.3,
+  "evidence_examples": [
+    {
+      "window_id": "W01-nova-compute",
+      "score": 0.348,
+      "summary": "EARLY WARNING: nova-compute emitted 6 non-baseline warning/exception templates (p95=35ms).",
+      "log_ids": [
+        "OSABN-00165",
+        "OSABN-00262"
+      ],
+      "metrics": {
+        "log_volume": 67.0,
+        "error_rate": 0.0,
+        "warn_rate": 0.0299,
+        "error_count": 0.0,
+        "rare_template_burst": 6.0,
+        "p95_latency_ms": 35.0,
+        "latency_slope": 0.0,
+        "error_slope": 0.0,
+        "cpu_mean_pct": 28.0,
+        "mem_mean_pct": 42.0,
+        "mem_slope": 0.0
+      }
+    },
+    {
+      "window_id": "W06-nova-compute",
+      "score": 0.352,
+      "summary": "EARLY WARNING: nova-compute emitted 7 non-baseline warning/exception templates (p95=35ms).",
+      "log_ids": [
+        "OSABN-00810",
+        "OSABN-00904",
+        "OSABN-00907"
+      ],
+      "metrics": {
+        "log_volume": 69.0,
+        "error_rate": 0.0,
+        "warn_rate": 0.0435,
+        "error_count": 0.0,
+        "rare_template_burst": 7.0,
+        "p95_latency_ms": 35.0,
+        "latency_slope": 0.0,
+        "error_slope": 0.0,
+        "cpu_mean_pct": 28.0,
+        "mem_mean_pct": 42.0,
+        "mem_slope": 0.0
+      }
+    },
+    {
+      "window_id": "W08-nova-compute",
+      "score": 0.35,
+      "summary": "EARLY WARNING: nova-compute emitted 6 non-baseline warning/exception templates (p95=35ms).",
+      "log_ids": [
+        "OSABN-01089",
+        "OSABN-01168"
+      ],
+      "metrics": {
+        "log_volume": 53.0,
+        "error_rate": 0.0,
+        "warn_rate": 0.0377,
+        "error_count": 0.0,
+        "rare_template_burst": 6.0,
+        "p95_latency_ms": 35.0,
+        "latency_slope": 0.0,
+        "error_slope": 0.0,
+        "cpu_mean_pct": 28.0,
+        "mem_mean_pct": 42.0,
+        "mem_slope": 0.0
+      }
+    },
+    {
+      "window_id": "W10-nova-compute",
+      "score": 0.352,
+      "summary": "EARLY WARNING: nova-compute emitted 7 non-baseline warning/exception templates (p95=35ms).",
+      "log_ids": [
+        "OSABN-01348",
+        "OSABN-01435",
+        "OSABN-01441"
+      ],
+      "metrics": {
+        "log_volume": 65.0,
+        "error_rate": 0.0,
+        "warn_rate": 0.0462,
+        "error_count": 0.0,
+        "rare_template_burst": 7.0,
+        "p95_latency_ms": 35.0,
+        "latency_slope": 0.0,
+        "error_slope": 0.0,
+        "cpu_mean_pct": 28.0,
+        "mem_mean_pct": 42.0,
+        "mem_slope": 0.0
+      }
+    },
+    {
+      "window_id": "W12-nova-compute",
+      "score": 0.351,
+      "summary": "EARLY WARNING: nova-compute emitted 7 non-baseline warning/exception templates (p95=35ms).",
+      "log_ids": [
+        "OSABN-01579",
+        "OSABN-01629",
+        "OSABN-01717"
+      ],
+      "metrics": {
+        "log_volume": 72.0,
+        "error_rate": 0.0,
+        "warn_rate": 0.0417,
+        "error_count": 0.0,
+        "rare_template_burst": 7.0,
+        "p95_latency_ms": 35.0,
+        "latency_slope": 0.0,
+        "error_slope": 0.0,
+        "cpu_mean_pct": 28.0,
+        "mem_mean_pct": 42.0,
+        "mem_slope": 0.0
+      }
+    },
+    {
+      "window_id": "W15-nova-compute",
+      "score": 0.353,
+      "summary": "EARLY WARNING: nova-compute emitted 7 non-baseline warning/exception templates (p95=35ms).",
+      "log_ids": [
+        "OSABN-02001",
+        "OSABN-02004",
+        "OSABN-02103"
+      ],
+      "metrics": {
+        "log_volume": 64.0,
+        "error_rate": 0.0,
+        "warn_rate": 0.0469,
+        "error_count": 0.0,
+        "rare_template_burst": 7.0,
+        "p95_latency_ms": 35.0,
+        "latency_slope": 0.0,
+        "error_slope": 0.0,
+        "cpu_mean_pct": 28.0,
+        "mem_mean_pct": 42.0,
+        "mem_slope": 0.0
+      }
+    },
+    {
+      "window_id": "W17-nova-compute",
+      "score": 0.354,
+      "summary": "EARLY WARNING: nova-compute emitted 7 non-baseline warning/exception templates (p95=35ms).",
+      "log_ids": [
+        "OSABN-02286",
+        "OSABN-02291",
+        "OSABN-02380"
+      ],
+      "metrics": {
+        "log_volume": 59.0,
+        "error_rate": 0.0,
+        "warn_rate": 0.0508,
+        "error_count": 0.0,
+        "rare_template_burst": 7.0,
+        "p95_latency_ms": 35.0,
+        "latency_slope": 0.0,
+        "error_slope": 0.0,
+        "cpu_mean_pct": 28.0,
+        "mem_mean_pct": 42.0,
+        "mem_slope": 0.0
+      }
+    },
+    {
+      "window_id": "W19-nova-compute",
+      "score": 0.352,
+      "summary": "EARLY WARNING: nova-compute emitted 7 non-baseline warning/exception templates (p95=35ms).",
+      "log_ids": [
+        "OSABN-02567",
+        "OSABN-02572",
+        "OSABN-02663"
+      ],
+      "metrics": {
+        "log_volume": 68.0,
+        "error_rate": 0.0,
+        "warn_rate": 0.0441,
+        "error_count": 0.0,
+        "rare_template_burst": 7.0,
+        "p95_latency_ms": 35.0,
+        "latency_slope": 0.0,
+        "error_slope": 0.0,
+        "cpu_mean_pct": 28.0,
+        "mem_mean_pct": 42.0,
+        "mem_slope": 0.0
+      }
+    },
+    {
+      "window_id": "W21-nova-compute",
+      "score": 0.347,
+      "summary": "EARLY WARNING: nova-compute emitted 6 non-baseline warning/exception templates (p95=35ms).",
+      "log_ids": [
+        "OSABN-02855",
+        "OSABN-02942"
+      ],
+      "metrics": {
+        "log_volume": 72.0,
+        "error_rate": 0.0,
+        "warn_rate": 0.0278,
+        "error_count": 0.0,
+        "rare_template_burst": 6.0,
+        "p95_latency_ms": 35.0,
+        "latency_slope": 0.0,
+        "error_slope": 0.0,
+        "cpu_mean_pct": 28.0,
+        "mem_mean_pct": 42.0,
+        "mem_slope": 0.0
+      }
+    },
+    {
+      "window_id": "W24-nova-compute",
+      "score": 0.351,
+      "summary": "EARLY WARNING: nova-compute emitted 7 non-baseline warning/exception templates (p95=35ms).",
+      "log_ids": [
+        "OSABN-03232",
+        "OSABN-03239",
+        "OSABN-03328"
+      ],
+      "metrics": {
+        "log_volume": 70.0,
+        "error_rate": 0.0,
+        "warn_rate": 0.0429,
+        "error_count": 0.0,
+        "rare_template_burst": 7.0,
+        "p95_latency_ms": 35.0,
+        "latency_slope": 0.0,
+        "error_slope": 0.0,
+        "cpu_mean_pct": 28.0,
+        "mem_mean_pct": 42.0,
+        "mem_slope": 0.0
+      }
+    }
+  ]
+}
