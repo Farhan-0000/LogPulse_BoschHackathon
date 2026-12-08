@@ -21,6 +21,7 @@ import SkipNextIcon from "@mui/icons-material/SkipNext";
 import { CausalGraph } from "../components/CausalGraph";
 import { MetricTrendCard } from "../components/MetricTrendCard";
 import { RemediationList } from "../components/RemediationList";
+import { RiskTimelineCard } from "../components/RiskTimelineCard";
 import { ShapBarChart } from "../components/ShapBarChart";
 import type { CaseSummary, IncidentSnapshot } from "../types/api";
 
@@ -197,6 +198,19 @@ export function IncidentDemoPage({
             <Typography variant="caption" color="text.secondary" sx={{ mt: 0.75, display: "block" }}>
               {pred ? `Pattern: ${pred.risk_pattern.replace(/_/g, " ")}` : "Awaiting telemetry"}
             </Typography>
+            {pred?.horizon_probabilities && Object.keys(pred.horizon_probabilities).length > 0 && (
+              <Stack direction="row" spacing={0.5} flexWrap="wrap" useFlexGap sx={{ mt: 0.75 }}>
+                {Object.entries(pred.horizon_probabilities).map(([h, v]) => (
+                  <Chip
+                    key={h}
+                    size="small"
+                    variant="outlined"
+                    label={`${h}: ${Math.round(v * 100)}%`}
+                    sx={{ height: 20, fontSize: 10 }}
+                  />
+                ))}
+              </Stack>
+            )}
           </Paper>
         </Grid>
 
@@ -209,15 +223,20 @@ export function IncidentDemoPage({
               <Skeleton variant="text" height={48} />
             ) : (
               <Typography variant="h4" sx={{ mt: 0.75 }}>
-                {pred?.ttf_minutes !== null && pred?.ttf_minutes !== undefined
-                  ? `~${pred.ttf_minutes.toFixed(1)} min`
-                  : "No upward trend"}
+                {pred?.ttf_status === "trending" && pred?.ttf_minutes !== null && pred?.ttf_minutes !== undefined
+                  ? pred.ttf_low_minutes !== null &&
+                    pred.ttf_low_minutes !== undefined &&
+                    pred.ttf_high_minutes !== null &&
+                    pred.ttf_high_minutes !== undefined
+                    ? `${pred.ttf_low_minutes.toFixed(1)}–${pred.ttf_high_minutes.toFixed(1)}m`
+                    : `~${pred.ttf_minutes.toFixed(1)} min`
+                  : "No trend"}
               </Typography>
             )}
             <Typography variant="caption" color="text.secondary" sx={{ mt: 0.75, display: "block" }}>
-              {pred?.ttf_metric
-                ? `Damped Holt trend on ${pred.ttf_metric}`
-                : "Computed only when saturation slope rises"}
+              {pred?.ttf_status === "trending" && pred?.ttf_metric && pred?.ttf_minutes !== null
+                ? `Expected ${pred.ttf_minutes.toFixed(1)} min via ${pred.ttf_metric}`
+                : "No rising pre-fault threshold crossing"}
             </Typography>
           </Paper>
         </Grid>
@@ -285,6 +304,7 @@ export function IncidentDemoPage({
               currentWindow={windowIndex}
               preferredService={corr?.root_cause_service || pred?.target_service}
             />
+            <RiskTimelineCard caseId={caseId} currentWindow={windowIndex} />
           </Stack>
         </Grid>
 

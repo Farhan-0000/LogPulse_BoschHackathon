@@ -289,3 +289,27 @@ def test_evaluation_returns_404_when_missing(tmp_path: Path) -> None:
         assert res.status_code == 404
         assert res.json()["code"] == "EVAL_REPORT_NOT_FOUND"
         assert "backend.ml.evaluate" in str(res.json()["detail"])
+
+
+def test_risk_timeline_and_enhanced_prediction_fields(api_client: TestClient) -> None:
+    rt = api_client.get("/api/cases/scenario_db_pool_cascade/risk-timeline")
+    assert rt.status_code == 200
+    body = rt.json()
+    assert body["case_id"] == "scenario_db_pool_cascade"
+    assert body["fault_window_index"] == 24
+    assert body["first_alert_window"] is not None and body["first_alert_window"] < 24
+    assert body["lead_time_minutes"] is not None and body["lead_time_minutes"] > 0.0
+    assert len(body["points"]) == 30
+
+    # Scenario 2 W21 -> TTF range trending; W26 -> "no trend"
+    oom21 = api_client.get("/api/cases/scenario_memory_leak_oom/snapshot?window=21").json()
+    pred21 = oom21["prediction"]
+    assert pred21["ttf_status"] == "trending"
+    assert pred21["ttf_low_minutes"] is not None and pred21["ttf_high_minutes"] is not None
+    assert pred21["ttf_low_minutes"] <= pred21["ttf_minutes"] <= pred21["ttf_high_minutes"]
+    assert len(pred21["shap_groups"]) >= 1
+    assert "15m" in pred21["horizon_probabilities"]
+
+    oom26 = api_client.get("/api/cases/scenario_memory_leak_oom/snapshot?window=26").json()
+    assert oom26["prediction"]["ttf_status"] == "no trend"
+    assert oom26["prediction"]["ttf_minutes"] is None

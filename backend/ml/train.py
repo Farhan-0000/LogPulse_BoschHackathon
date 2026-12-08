@@ -36,7 +36,13 @@ import pandas as pd
 
 from backend.agents.anomaly import AnomalyAgent
 from backend.agents.correlation import CorrelationAgent
-from backend.agents.predictor import PredictorAgent, build_predictor_feature_frame, compute_file_sha256
+from backend.agents.predictor import (
+    HORIZONS,
+    PredictorAgent,
+    build_predictor_feature_frame,
+    compute_file_sha256,
+    train_logistic_baseline,
+)
 from backend.config import Settings, get_settings
 from backend.ingest.store import LogPulseStore
 
@@ -120,6 +126,32 @@ def _compute_domain_sample_weights(domains: list[str], target_cap: float = 20_00
     return weights
 
 
+def _merge_label_cols(wdf: pd.DataFrame, ldf: pd.DataFrame) -> pd.DataFrame:
+    cols = [
+        c
+        for c in (
+            "window_index",
+            "service",
+            "split",
+            "is_fault_active",
+            "is_system_fault_active",
+            "exclude_from_training",
+            "y_horizon_5m",
+            "y_horizon_15m",
+            "y_horizon_30m",
+        )
+        if c in ldf.columns
+    ]
+    merged = wdf.merge(ldf[cols], on=["window_index", "service"], how="inner")
+    for h in HORIZONS:
+        col = f"y_horizon_{h}m"
+        if col not in merged.columns:
+            merged[col] = merged.get("y_horizon_15m", 0)
+    if "exclude_from_training" not in merged.columns:
+        merged["exclude_from_training"] = merged.get("is_fault_active", 0)
+    return merged
+
+
 def run_training(
     smoke: bool = False,
     force: bool = False,
@@ -164,11 +196,7 @@ def run_training(
             ldf = pd.read_parquet(lp)
             if smoke:
                 wdf = wdf.head(120).copy()
-            merged = wdf.merge(
-                ldf[["window_index", "service", "split", "is_fault_active", "is_system_fault_active", "y_horizon_15m"]],
-                on=["window_index", "service"],
-                how="inner",
-            )
+            merged = _merge_label_cols(wdf, ldf)
             train_part = merged[merged["split"] == "train"].copy()
             clean_part = train_part[train_part["is_system_fault_active"] == 0].copy()
             if not clean_part.empty:
@@ -178,19 +206,22 @@ def run_training(
                 aiops_train_pairs.append((cid, train_part))
 
         aiops_anom_path = out_models / "anomaly_aiops.joblib"
-        if force or not aiops_anom_path.exists():
+        if (force and len(aiops_train_pairs) == len(AIOPS_CASE_IDS)) or (not aiops_anom_path.exists() and aiops_clean_frames):
             aiops_agent = AnomalyAgent(alpha=0.015, n_estimators=n_est_if)
-            if aiops_clean_frames:
-                aiops_agent.fit(pd.concat(aiops_clean_frames, ignore_index=True))
+            aiops_agent.fit(pd.concat(aiops_clean_frames, ignore_index=True))
             aiops_agent.save(aiops_anom_path)
             trained_summary["artifacts"]["anomaly_aiops.joblib"] = {
                 "status": "trained",
                 "clean_rows": sum(len(f) for f in aiops_clean_frames),
                 "fused_threshold": aiops_agent.fused_threshold,
             }
-        else:
+        elif aiops_anom_path.exists():
             aiops_agent = AnomalyAgent.load(aiops_anom_path)
             trained_summary["artifacts"]["anomaly_aiops.joblib"] = {"status": "cached"}
+        else:
+            aiops_agent = AnomalyAgent(alpha=0.015, n_estimators=n_est_if)
+            aiops_agent.save(aiops_anom_path)
+            trained_summary["artifacts"]["anomaly_aiops.joblib"] = {"status": "unfitted_no_data"}
 
         # --- 2. AnomalyAgent: OpenStack (normal1 + normal2 + clean VM sessions) ---
         os_anom_path = out_models / "anomaly_openstack.joblib"
@@ -208,13 +239,12 @@ def run_training(
                 edf = pd.read_parquet(ep)
                 os_sess_frames.append(edf.head(100) if smoke else edf)
 
-        if force or not os_anom_path.exists():
+        if (force or not os_anom_path.exists()) and os_win_frames:
             os_agent = AnomalyAgent(alpha=0.01, n_estimators=n_est_if)
-            if os_win_frames:
-                os_agent.fit(
-                    pd.concat(os_win_frames, ignore_index=True),
-                    clean_sessions_df=pd.concat(os_sess_frames, ignore_index=True) if os_sess_frames else None,
-                )
+            os_agent.fit(
+                pd.concat(os_win_frames, ignore_index=True),
+                clean_sessions_df=pd.concat(os_sess_frames, ignore_index=True) if os_sess_frames else None,
+            )
             os_agent.save(os_anom_path)
             trained_summary["artifacts"]["anomaly_openstack.joblib"] = {
                 "status": "trained",
@@ -222,9 +252,13 @@ def run_training(
                 "clean_sessions": sum(len(f) for f in os_sess_frames),
                 "entity_threshold": round(os_agent.entity_threshold, 4),
             }
-        else:
+        elif os_anom_path.exists():
             os_agent = AnomalyAgent.load(os_anom_path)
             trained_summary["artifacts"]["anomaly_openstack.joblib"] = {"status": "cached"}
+        else:
+            os_agent = AnomalyAgent(alpha=0.01, n_estimators=n_est_if)
+            os_agent.save(os_anom_path)
+            trained_summary["artifacts"]["anomaly_openstack.joblib"] = {"status": "unfitted_no_data"}
 
         # --- 3. AnomalyAgent: BGL (clean `train` windows of bgl_full) ---
         bgl_anom_path = out_models / "anomaly_bgl.joblib"
@@ -236,11 +270,7 @@ def run_training(
             bl = pd.read_parquet(bgl_lp)
             if smoke:
                 bw = bw.head(200).copy()
-            bgl_merged = bw.merge(
-                bl[["window_index", "service", "split", "is_fault_active", "is_system_fault_active", "y_horizon_15m"]],
-                on=["window_index", "service"],
-                how="inner",
-            )
+            bgl_merged = _merge_label_cols(bw, bl)
             bgl_train_part = bgl_merged[bgl_merged["split"] == "train"].copy()
 
         bgl_clean = (
@@ -248,19 +278,22 @@ def run_training(
             if not bgl_train_part.empty
             else pd.DataFrame()
         )
-        if force or not bgl_anom_path.exists():
+        if (force or not bgl_anom_path.exists()) and not bgl_clean.empty:
             bgl_agent = AnomalyAgent(alpha=0.01, n_estimators=n_est_if)
-            if not bgl_clean.empty:
-                bgl_agent.fit(bgl_clean)
+            bgl_agent.fit(bgl_clean)
             bgl_agent.save(bgl_anom_path)
             trained_summary["artifacts"]["anomaly_bgl.joblib"] = {
                 "status": "trained",
                 "clean_rows": int(len(bgl_clean)),
                 "fused_threshold": bgl_agent.fused_threshold,
             }
-        else:
+        elif bgl_anom_path.exists():
             bgl_agent = AnomalyAgent.load(bgl_anom_path)
             trained_summary["artifacts"]["anomaly_bgl.joblib"] = {"status": "cached"}
+        else:
+            bgl_agent = AnomalyAgent(alpha=0.01, n_estimators=n_est_if)
+            bgl_agent.save(bgl_anom_path)
+            trained_summary["artifacts"]["anomaly_bgl.joblib"] = {"status": "unfitted_no_data"}
 
         # --- 4. AnomalyAgent: HDFS_v1 (clean train windows + strictly Normal train blk_* sessions) ---
         hdfs_anom_path = out_models / "anomaly_hdfs.joblib"
@@ -273,11 +306,7 @@ def run_training(
         if hdfs_wp.exists() and hdfs_wlp.exists():
             hw = pd.read_parquet(hdfs_wp)
             hl = pd.read_parquet(hdfs_wlp)
-            hdfs_merged = hw.merge(
-                hl[["window_index", "service", "split", "is_fault_active", "is_system_fault_active", "y_horizon_15m"]],
-                on=["window_index", "service"],
-                how="inner",
-            )
+            hdfs_merged = _merge_label_cols(hw, hl)
             hdfs_train_part = hdfs_merged[hdfs_merged["split"] == "train"].copy()
         if hdfs_ep.exists() and hdfs_elp.exists():
             he = pd.read_parquet(hdfs_ep)
@@ -295,13 +324,12 @@ def run_training(
         if hdfs_clean_win.empty and not hdfs_train_part.empty:
             hdfs_clean_win = hdfs_train_part.copy()
 
-        if force or not hdfs_anom_path.exists():
+        if (force or not hdfs_anom_path.exists()) and not hdfs_clean_win.empty:
             hdfs_agent = AnomalyAgent(alpha=0.01, n_estimators=n_est_if)
-            if not hdfs_clean_win.empty:
-                hdfs_agent.fit(
-                    hdfs_clean_win,
-                    clean_sessions_df=hdfs_clean_sess if not hdfs_clean_sess.empty else None,
-                )
+            hdfs_agent.fit(
+                hdfs_clean_win,
+                clean_sessions_df=hdfs_clean_sess if not hdfs_clean_sess.empty else None,
+            )
             hdfs_agent.save(hdfs_anom_path)
             trained_summary["artifacts"]["anomaly_hdfs.joblib"] = {
                 "status": "trained",
@@ -310,9 +338,13 @@ def run_training(
                 "entity_threshold": round(hdfs_agent.entity_threshold, 4),
                 "fused_threshold": hdfs_agent.fused_threshold,
             }
-        else:
+        elif hdfs_anom_path.exists():
             hdfs_agent = AnomalyAgent.load(hdfs_anom_path)
             trained_summary["artifacts"]["anomaly_hdfs.joblib"] = {"status": "cached"}
+        else:
+            hdfs_agent = AnomalyAgent(alpha=0.01, n_estimators=n_est_if)
+            hdfs_agent.save(hdfs_anom_path)
+            trained_summary["artifacts"]["anomaly_hdfs.joblib"] = {"status": "unfitted_no_data"}
 
         # --- 5. AnomalyAgent: Hadoop (clean Normal train windows + Normal train application_* sessions) ---
         had_anom_path = out_models / "anomaly_hadoop.joblib"
@@ -325,11 +357,7 @@ def run_training(
         if had_wp.exists() and had_wlp.exists():
             dw = pd.read_parquet(had_wp)
             dl = pd.read_parquet(had_wlp)
-            had_merged = dw.merge(
-                dl[["window_index", "service", "split", "is_fault_active", "is_system_fault_active", "y_horizon_15m"]],
-                on=["window_index", "service"],
-                how="inner",
-            )
+            had_merged = _merge_label_cols(dw, dl)
             had_train_part = had_merged[had_merged["split"] == "train"].copy()
         if had_ep.exists() and had_elp.exists():
             de = pd.read_parquet(had_ep)
@@ -346,7 +374,7 @@ def run_training(
             if not had_train_part.empty
             else pd.DataFrame()
         )
-        if force or not had_anom_path.exists():
+        if (force or not had_anom_path.exists()) and (not had_clean_win.empty or not had_clean_sess.empty):
             had_agent = AnomalyAgent(alpha=0.01, n_estimators=n_est_if)
             if not had_clean_win.empty:
                 had_agent.fit(
@@ -363,9 +391,13 @@ def run_training(
                 "entity_threshold": round(had_agent.entity_threshold, 4),
                 "fused_threshold": had_agent.fused_threshold,
             }
-        else:
+        elif had_anom_path.exists():
             had_agent = AnomalyAgent.load(had_anom_path)
             trained_summary["artifacts"]["anomaly_hadoop.joblib"] = {"status": "cached"}
+        else:
+            had_agent = AnomalyAgent(alpha=0.01, n_estimators=n_est_if)
+            had_agent.save(had_anom_path)
+            trained_summary["artifacts"]["anomaly_hadoop.joblib"] = {"status": "unfitted_no_data"}
 
         # --- 6. AnomalyAgent: 5 Validation Scenarios (clean warmup windows w < 10) ---
         sc_anom_path = out_models / "anomaly_scenarios.joblib"
@@ -401,75 +433,77 @@ def run_training(
 
         # --- 7. Build Strictly-Real Multi-Domain Feature Matrix for `predictor_real_lgbm.joblib` ---
         real_feat_parts: list[pd.DataFrame] = []
-        real_y_parts: list[pd.Series] = []
+        real_y_parts: dict[int, list[pd.Series]] = {h: [] for h in HORIZONS}
         real_domains: list[str] = []
         domain_row_summary: dict[str, dict[str, int]] = {}
+        lbl_join_cols = ["window_index", "service", "exclude_from_training", *(f"y_horizon_{h}m" for h in HORIZONS)]
 
-        def _append_real_part(domain_tag: str, feat_df: pd.DataFrame, y_ser: pd.Series) -> None:
-            if feat_df.empty:
+        def _append_real_part(domain_tag: str, aligned_df: pd.DataFrame) -> None:
+            if aligned_df.empty:
                 return
-            real_feat_parts.append(feat_df)
-            real_y_parts.append(y_ser.astype(int))
-            real_domains.extend([domain_tag] * len(feat_df))
+            # Strictly exclude windows already inside an active fault from training
+            filtered = aligned_df[aligned_df["exclude_from_training"].astype(int) == 0].copy()
+            if filtered.empty:
+                return
+            real_feat_parts.append(filtered)
+            for h in HORIZONS:
+                real_y_parts[h].append(filtered[f"y_horizon_{h}m"].astype(int))
+            real_domains.extend([domain_tag] * len(filtered))
             cur = domain_row_summary.setdefault(domain_tag, {"rows": 0, "positives": 0})
-            cur["rows"] += int(len(feat_df))
-            cur["positives"] += int(y_ser.astype(int).sum())
+            cur["rows"] += int(len(filtered))
+            cur["positives"] += int(filtered["y_horizon_15m"].astype(int).sum())
 
         # 7a. AIOpsArena (all 4 single + complex train splits)
         for cid, train_part in aiops_train_pairs:
             edges = _load_edges(store, cid, base_data)
             f_df = aiops_agent.score_windows_frame(train_part)
             feat = build_predictor_feature_frame(train_part, f_df, correlation_agent=corr_agent, service_edges=edges)
-            aligned = feat.merge(
-                train_part[["window_index", "service", "y_horizon_15m"]],
-                on=["window_index", "service"],
-                how="inner",
-            )
-            _append_real_part("aiops", aligned, aligned["y_horizon_15m"])
+            aligned = feat.merge(train_part[lbl_join_cols], on=["window_index", "service"], how="inner")
+            _append_real_part("aiops", aligned)
 
         # 7b. BGL (`bgl_full` train split, native NaN CPU/RAM/latency)
         if not bgl_train_part.empty:
             bgl_f_df = bgl_agent.score_windows_frame(bgl_train_part)
             bgl_feat = build_predictor_feature_frame(bgl_train_part, bgl_f_df, correlation_agent=corr_agent)
-            bgl_aligned = bgl_feat.merge(
-                bgl_train_part[["window_index", "service", "y_horizon_15m"]],
-                on=["window_index", "service"],
-                how="inner",
-            )
-            _append_real_part("bgl", bgl_aligned, bgl_aligned["y_horizon_15m"])
+            bgl_aligned = bgl_feat.merge(bgl_train_part[lbl_join_cols], on=["window_index", "service"], how="inner")
+            _append_real_part("bgl", bgl_aligned)
 
         # 7c. HDFS_v1 (`hdfs_v1` train split, native NaN CPU/RAM/latency)
         if not hdfs_train_part.empty:
             hdfs_f_df = hdfs_agent.score_windows_frame(hdfs_train_part)
             hdfs_feat = build_predictor_feature_frame(hdfs_train_part, hdfs_f_df, correlation_agent=corr_agent)
-            hdfs_aligned = hdfs_feat.merge(
-                hdfs_train_part[["window_index", "service", "y_horizon_15m"]],
-                on=["window_index", "service"],
-                how="inner",
-            )
-            _append_real_part("hdfs", hdfs_aligned, hdfs_aligned["y_horizon_15m"])
+            hdfs_aligned = hdfs_feat.merge(hdfs_train_part[lbl_join_cols], on=["window_index", "service"], how="inner")
+            _append_real_part("hdfs", hdfs_aligned)
 
         # 7d. Hadoop (`hadoop_jobs` train split, clean Normal baseline windows)
         if not had_train_part.empty:
             had_f_df = had_agent.score_windows_frame(had_train_part)
             had_feat = build_predictor_feature_frame(had_train_part, had_f_df, correlation_agent=corr_agent)
-            had_aligned = had_feat.merge(
-                had_train_part[["window_index", "service", "y_horizon_15m"]],
-                on=["window_index", "service"],
-                how="inner",
-            )
-            _append_real_part("hadoop", had_aligned, had_aligned["y_horizon_15m"])
+            had_aligned = had_feat.merge(had_train_part[lbl_join_cols], on=["window_index", "service"], how="inner")
+            _append_real_part("hadoop", had_aligned)
 
         # 7e. OpenStack (`openstack_normal1` clean baseline, native NaN CPU/RAM)
         if os_win_frames:
             os_n1 = os_win_frames[0]
             os_f_df = os_agent.score_windows_frame(os_n1)
             os_feat = build_predictor_feature_frame(os_n1, os_f_df, correlation_agent=corr_agent)
-            os_feat["y_horizon_15m"] = 0
-            _append_real_part("openstack", os_feat, os_feat["y_horizon_15m"])
+            os_feat["exclude_from_training"] = 0
+            for h in HORIZONS:
+                os_feat[f"y_horizon_{h}m"] = 0
+            _append_real_part("openstack", os_feat)
 
         pred_real_path = out_models / "predictor_real_lgbm.joblib"
-        if force or not pred_real_path.exists():
+        logreg_real_path = out_models / "logreg_real_baseline.joblib"
+        real_stale = False
+        if pred_real_path.exists() and not force:
+            try:
+                cached_real = joblib.load(pred_real_path)
+                real_stale = not hasattr(cached_real, "horizon_models") or (
+                    getattr(cached_real, "is_fitted", False) and not logreg_real_path.exists()
+                )
+            except Exception:
+                real_stale = True
+        if force or not pred_real_path.exists() or real_stale:
             pred_real = PredictorAgent(
                 n_estimators=n_est_lgb,
                 max_depth=max_depth_lgb,
@@ -477,16 +511,28 @@ def run_training(
             )
             if real_feat_parts:
                 X_real = pd.concat(real_feat_parts, ignore_index=True)
-                y_real = pd.concat(real_y_parts, ignore_index=True)
+                y_real_horizons = {h: pd.concat(parts, ignore_index=True) for h, parts in real_y_parts.items()}
+                y_real = y_real_horizons[15]
                 sw_real = _compute_domain_sample_weights(real_domains, target_cap=20_000.0)
-                pred_real.fit(X_real, y_real, sample_weight=sw_real)
+                pred_real.fit(X_real, y_real, sample_weight=sw_real, y_horizons=y_real_horizons)
                 trained_summary["artifacts"]["predictor_real_lgbm.joblib"] = {
                     "status": "trained",
                     "rows": int(len(X_real)),
                     "positives": int(y_real.sum()),
                     "domains": domain_row_summary,
                     "model_variant": pred_real.model_variant,
+                    "cv_summary": pred_real.cv_summary,
+                    "calibration_summary": pred_real.calibration_summary,
                 }
+                lr_pipe = train_logistic_baseline(X_real, y_real, feature_names=pred_real.feature_names, sample_weight=sw_real)
+                if lr_pipe is not None:
+                    import joblib as _jl
+
+                    _jl.dump(lr_pipe, logreg_real_path)
+                    trained_summary["artifacts"]["logreg_real_baseline.joblib"] = {
+                        "status": "trained",
+                        "rows": int(len(X_real)),
+                    }
             else:
                 trained_summary["artifacts"]["predictor_real_lgbm.joblib"] = {
                     "status": "fallback_no_data",
@@ -498,24 +544,36 @@ def run_training(
 
         # --- 8. Unified Runtime PredictorAgent (`predictor_lgbm.joblib`: real train splits + 5 scenarios) ---
         pred_unified_path = out_models / "predictor_lgbm.joblib"
-        if force or not pred_unified_path.exists():
+        uni_stale = False
+        if pred_unified_path.exists() and not force:
+            try:
+                cached_uni = joblib.load(pred_unified_path)
+                uni_stale = not hasattr(cached_uni, "horizon_models")
+            except Exception:
+                uni_stale = True
+        if force or not pred_unified_path.exists() or uni_stale:
             uni_feat_parts = list(real_feat_parts)
-            uni_y_parts = list(real_y_parts)
+            uni_y_parts: dict[int, list[pd.Series]] = {h: list(parts) for h, parts in real_y_parts.items()}
             uni_domains = list(real_domains)
             sc_lbl_path = splits_dir / "scenarios_labels.parquet"
             if sc_lbl_path.exists() and sc_full_map:
                 sc_lbl_df = pd.read_parquet(sc_lbl_path)
+                sc_join_cols = [c for c in lbl_join_cols if c in sc_lbl_df.columns]
                 for cid, wdf in sc_full_map.items():
                     edges = _load_edges(store, cid, base_data)
                     findings = sc_agent.score_windows(wdf)
                     feat = build_predictor_feature_frame(
                         wdf, findings, correlation_agent=corr_agent, service_edges=edges
                     )
-                    lbl_sub = sc_lbl_df[sc_lbl_df["case_id"] == cid][["window_index", "service", "y_horizon_15m"]]
+                    lbl_sub = sc_lbl_df[sc_lbl_df["case_id"] == cid][sc_join_cols]
                     aligned = feat.merge(lbl_sub, on=["window_index", "service"], how="inner")
+                    if "exclude_from_training" in aligned.columns:
+                        aligned = aligned[aligned["exclude_from_training"].astype(int) == 0].copy()
                     if not aligned.empty:
                         uni_feat_parts.append(aligned)
-                        uni_y_parts.append(aligned["y_horizon_15m"].astype(int))
+                        for h in HORIZONS:
+                            h_col = f"y_horizon_{h}m" if f"y_horizon_{h}m" in aligned.columns else "y_horizon_15m"
+                            uni_y_parts[h].append(aligned[h_col].astype(int))
                         uni_domains.extend(["scenarios"] * len(aligned))
 
             pred_uni = PredictorAgent(
@@ -525,14 +583,17 @@ def run_training(
             )
             if uni_feat_parts:
                 X_uni = pd.concat(uni_feat_parts, ignore_index=True)
-                y_uni = pd.concat(uni_y_parts, ignore_index=True)
+                y_uni_horizons = {h: pd.concat(parts, ignore_index=True) for h, parts in uni_y_parts.items()}
+                y_uni = y_uni_horizons[15]
                 sw_uni = _compute_domain_sample_weights(uni_domains, target_cap=20_000.0)
-                pred_uni.fit(X_uni, y_uni, sample_weight=sw_uni)
+                pred_uni.fit(X_uni, y_uni, sample_weight=sw_uni, y_horizons=y_uni_horizons)
                 trained_summary["artifacts"]["predictor_lgbm.joblib"] = {
                     "status": "trained",
                     "rows": int(len(X_uni)),
                     "positives": int(y_uni.sum()),
                     "model_variant": pred_uni.model_variant,
+                    "cv_summary": pred_uni.cv_summary,
+                    "calibration_summary": pred_uni.calibration_summary,
                 }
             pred_uni.save(pred_unified_path)
         else:

@@ -198,6 +198,10 @@ def _ingest_aiops_cases(
 
     for cid, rel_path, title, desc in specs:
         src_dir = settings.raw_slices_dir / "AIOpsArena" / rel_path
+        if not src_dir.exists() and rel_path.parts[0] == "single":
+            fallback_dir = settings.raw_slices_dir / "AIOpsArena" / rel_path.parts[1]
+            if fallback_dir.exists():
+                src_dir = fallback_dir
         if not src_dir.exists():
             results.append({"case_id": cid, "status": "missing_raw_source"})
             continue

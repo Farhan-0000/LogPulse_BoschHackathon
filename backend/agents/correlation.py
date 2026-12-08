@@ -114,13 +114,13 @@ class CorrelationAgent:
 
         return g
 
-    def compute_upstream_context(
+    def compute_neighbor_context(
         self,
         windows_df: pd.DataFrame,
         findings: list[AnomalyFinding],
         service_edges: list[dict[str, Any]] | None = None,
-    ) -> dict[tuple[int, str], tuple[float, int]]:
-        """Compute `(max_upstream_anomaly, affected_neighbor_count)` per `(window_index, service)`.
+    ) -> dict[tuple[int, str], tuple[float, float, int]]:
+        """Compute `(max_upstream_anomaly, max_downstream_anomaly, affected_neighbor_count)` per `(window_index, service)`.
 
         Strictly causal: only uses anomaly scores at `window_index` and up to 2 preceding windows.
         """
@@ -136,12 +136,13 @@ class CorrelationAgent:
             (f.window_index, f.service): bool(f.is_anomalous or f.early_warning) for f in findings
         }
 
-        context: dict[tuple[int, str], tuple[float, int]] = {}
+        context: dict[tuple[int, str], tuple[float, float, int]] = {}
         for row in windows_df[["window_index", "service"]].drop_duplicates().itertuples(index=False):
             w = int(row.window_index)
             svc = str(row.service)
             preds = list(g.predecessors(svc)) if svc in g else []
-            neighbors = set(preds) | (set(g.successors(svc)) if svc in g else set())
+            succs = list(g.successors(svc)) if svc in g else []
+            neighbors = set(preds) | set(succs)
 
             max_up = 0.0
             for up in preds:
@@ -151,13 +152,31 @@ class CorrelationAgent:
                         if s > max_up:
                             max_up = s
 
+            max_down = 0.0
+            for dn in succs:
+                for lag in (0, 1, 2):
+                    if w - lag >= 0:
+                        s = score_map.get((w - lag, dn), 0.0)
+                        if s > max_down:
+                            max_down = s
+
             aff_neighbors = 0
             for nb in neighbors:
                 if any(anom_map.get((w - lag, nb), False) for lag in (0, 1, 2) if w - lag >= 0):
                     aff_neighbors += 1
 
-            context[(w, svc)] = (round(max_up, 4), aff_neighbors)
+            context[(w, svc)] = (round(max_up, 4), round(max_down, 4), aff_neighbors)
         return context
+
+    def compute_upstream_context(
+        self,
+        windows_df: pd.DataFrame,
+        findings: list[AnomalyFinding],
+        service_edges: list[dict[str, Any]] | None = None,
+    ) -> dict[tuple[int, str], tuple[float, int]]:
+        """Compute `(max_upstream_anomaly, affected_neighbor_count)` per `(window_index, service)`."""
+        ctx = self.compute_neighbor_context(windows_df, findings, service_edges=service_edges)
+        return {k: (v[0], v[2]) for k, v in ctx.items()}
 
     def correlate(
         self,

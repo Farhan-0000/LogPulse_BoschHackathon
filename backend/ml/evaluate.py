@@ -32,12 +32,20 @@ import numpy as np
 import pandas as pd
 from sklearn.metrics import average_precision_score, f1_score, precision_score, recall_score, roc_auc_score
 
+import joblib
+
 from backend.agents.anomaly import AnomalyAgent
 from backend.agents.baseline import StaticZScoreBaseline
 from backend.agents.correlation import CorrelationAgent
 from backend.agents.predictor import (
+    ABLATION_GROUP_ORDER,
+    FEATURE_NAMES,
+    HORIZONS,
     PredictorAgent,
+    apply_alert_state_machine,
     build_predictor_feature_frame,
+    estimate_threshold_crossing_ttf,
+    train_logistic_baseline,
     verify_model_checksum,
 )
 from backend.config import Settings, get_settings
@@ -55,6 +63,7 @@ ALL_MODEL_ARTIFACTS = (
     "anomaly_scenarios.joblib",
     "predictor_real_lgbm.joblib",
     "predictor_lgbm.joblib",
+    "logreg_real_baseline.joblib",
 )
 
 
@@ -88,15 +97,12 @@ def _compute_lead_time(
     fault_start_window: int | None,
     max_lookback: int = 15,
 ) -> float | None:
-    """Compute early-warning lead time in minutes before `fault_start_window` (or 0 if detected during fault)."""
+    """Compute strict pre-fault early-warning lead time in minutes (excludes windows at/inside fault)."""
     if fault_start_window is None or not alert_windows:
         return None
-    pre_alerts = [w for w in alert_windows if fault_start_window - max_lookback <= w <= fault_start_window]
+    pre_alerts = [w for w in alert_windows if fault_start_window - max_lookback <= w < fault_start_window]
     if pre_alerts:
         return float(fault_start_window - min(pre_alerts))
-    during = [w for w in alert_windows if fault_start_window < w <= fault_start_window + 15]
-    if during:
-        return 0.0
     return None
 
 
@@ -122,6 +128,7 @@ def _evaluate_aiops_case(
     corr_agent: CorrelationAgent,
     store: LogPulseStore | None,
     smoke: bool,
+    logreg_pipe: Any = None,
 ) -> dict[str, Any]:
     wp = base_dir / case_id / "telemetry_windows.parquet"
     lp = base_dir / "splits" / f"{case_id}_labels.parquet"
@@ -138,7 +145,39 @@ def _evaluate_aiops_case(
     findings = aiops_agent.score_windows(wdf)
     base_df = StaticZScoreBaseline().score_dataframe_fast(wdf).rename(columns={"baseline_triggered": "base_pred"})
     feat_df = build_predictor_feature_frame(wdf, findings, correlation_agent=corr_agent, service_edges=edges)
-    feat_df["pred_prob"] = pred_real.predict_proba_frame(feat_df)
+    feat_df["pred_prob"] = pred_real.predict_proba_frame(feat_df, horizon=15, calibrated=True)
+    for h in HORIZONS:
+        if h != 15:
+            feat_df[f"pred_prob_{h}m"] = pred_real.predict_proba_frame(feat_df, horizon=h, calibrated=True)
+
+    if logreg_pipe is not None:
+        X_lr = feat_df[pred_real.feature_names].astype(float).replace([np.inf, -np.inf], np.nan)
+        feat_df["logreg_prob"] = logreg_pipe.predict_proba(X_lr)[:, 1]
+    else:
+        feat_df["logreg_prob"] = np.nan
+
+    # Apply causal k-of-n + hysteresis + cooldown state machine per service
+    enter_thr = getattr(pred_real, "medium_threshold", 0.42)
+    exit_thr = max(0.20, enter_thr - 0.12)
+    benign_set = {(f.window_index, f.service) for f in findings if f.category == "BENIGN_SPIKE_SUPPRESSED"}
+    crit_set = {(f.window_index, f.service) for f in findings if f.category == "HEARTBEAT_SILENCE"}
+    feat_df = feat_df.sort_values(["service", "window_index"]).reset_index(drop=True)
+    sm_flags = np.zeros(len(feat_df), dtype=int)
+    for _, sgrp in feat_df.groupby("service", sort=False):
+        idxs = sgrp.index.to_numpy()
+        b_m = np.array([(int(w), str(s)) in benign_set for w, s in zip(sgrp["window_index"], sgrp["service"])], dtype=bool)
+        c_m = np.array([(int(w), str(s)) in crit_set for w, s in zip(sgrp["window_index"], sgrp["service"])], dtype=bool)
+        sm_flags[idxs] = apply_alert_state_machine(
+            sgrp["pred_prob"].to_numpy(dtype=float),
+            enter_threshold=enter_thr,
+            exit_threshold=exit_thr,
+            k=2,
+            n=3,
+            cooldown_windows=4,
+            benign_mask=b_m,
+            critical_override_mask=c_m,
+        )
+    feat_df["pred_alert"] = sm_flags
 
     anom_df = pd.DataFrame(
         [
@@ -152,11 +191,12 @@ def _evaluate_aiops_case(
         ]
     )
 
+    extra_prob_cols = [c for c in ("pred_prob", "pred_alert", "logreg_prob", "pred_prob_5m", "pred_prob_30m") if c in feat_df.columns]
     eval_df = (
         ldf[ldf["split"] == "test"]
         .merge(anom_df, on=["window_index", "service"], how="inner")
         .merge(base_df, on=["window_index", "service"], how="inner")
-        .merge(feat_df[["window_index", "service", "pred_prob"]], on=["window_index", "service"], how="inner")
+        .merge(feat_df[["window_index", "service", *extra_prob_cols]], on=["window_index", "service"], how="inner")
     )
 
     if eval_df.empty:
@@ -170,17 +210,21 @@ def _evaluate_aiops_case(
         anom_pred=("anom_pred", "max"),
         anom_score=("anom_score", "max"),
         pred_prob=("pred_prob", "max"),
+        pred_flag=("pred_alert", "max"),
     )
-    win_agg["pred_flag"] = (win_agg["pred_prob"] >= 0.40).astype(int)
 
-    # Identify held-out fault episodes in test split for lead-time & RCA evaluation
+    # Strict pre-fault subset (exclude windows already inside an active fault)
+    pre_eval = eval_df[eval_df["is_fault_active"] == 0].copy()
+    if pre_eval.empty or pre_eval["y_horizon_15m"].sum() == 0:
+        pre_eval = eval_df.copy()
+
+    # Identify held-out fault episodes in test split for strict pre-fault lead-time & RCA evaluation
     fault_rows = eval_df[eval_df["is_fault_active"] == 1].sort_values("window_index")
     fault_start = int(fault_rows["window_index"].min()) if not fault_rows.empty else None
     true_root = str(fault_rows["service"].iloc[0]) if not fault_rows.empty else None
 
     rca_info: dict[str, Any] = {"true_root_service": true_root, "predicted_root_service": None, "top1_hit": None}
     if fault_start is not None:
-        # Group distinct test fault episodes separated by >10 windows
         ep_rows: list[tuple[int, int, str]] = []
         cur_s = cur_e = int(fault_rows["window_index"].iloc[0])
         cur_svc = str(fault_rows["service"].iloc[0])
@@ -216,7 +260,7 @@ def _evaluate_aiops_case(
             "episodes_in_affected": sum(1 for e in ep_results if e["in_affected"]),
         }
 
-    return {
+    out: dict[str, Any] = {
         "case_id": case_id,
         "split": "test_chronological_purged",
         "test_windows": int(len(win_agg)),
@@ -225,10 +269,10 @@ def _evaluate_aiops_case(
         "baseline_3sigma_window": _binary_metrics(win_agg["y_fault"], win_agg["base_pred"], win_agg["base_score"]),
         "logpulse_anomaly_window": _binary_metrics(win_agg["y_fault"], win_agg["anom_pred"], win_agg["anom_score"]),
         "logpulse_anomaly_service_horizon": _binary_metrics(
-            eval_df["y_horizon_15m"], eval_df["anom_pred"], eval_df["anom_score"]
+            pre_eval["y_horizon_15m"], pre_eval["anom_pred"], pre_eval["anom_score"]
         ),
         "logpulse_predictor_lgbm_h15m": _binary_metrics(
-            eval_df["y_horizon_15m"], (eval_df["pred_prob"] >= 0.40).astype(int), eval_df["pred_prob"]
+            pre_eval["y_horizon_15m"], pre_eval["pred_alert"], pre_eval["pred_prob"]
         ),
         "lead_time_min": {
             "baseline_3sigma": _compute_lead_time(
@@ -243,6 +287,25 @@ def _evaluate_aiops_case(
         },
         "rca": rca_info,
     }
+    if logreg_pipe is not None and pre_eval["logreg_prob"].notna().any():
+        out["logistic_regression_h15m"] = _binary_metrics(
+            pre_eval["y_horizon_15m"],
+            (pre_eval["logreg_prob"] >= 0.50).astype(int),
+            pre_eval["logreg_prob"],
+        )
+    multi_h: dict[str, Any] = {}
+    for h in HORIZONS:
+        lbl_c = f"y_horizon_{h}m"
+        prob_c = "pred_prob" if h == 15 else f"pred_prob_{h}m"
+        if lbl_c in pre_eval.columns and prob_c in pre_eval.columns and len(np.unique(pre_eval[lbl_c])) >= 2:
+            multi_h[f"{h}m"] = _binary_metrics(
+                pre_eval[lbl_c],
+                (pre_eval[prob_c] >= enter_thr).astype(int),
+                pre_eval[prob_c],
+            )
+    if multi_h:
+        out["multi_horizon_metrics"] = multi_h
+    return out
 
 
 def _evaluate_bgl(
@@ -516,6 +579,67 @@ def _evaluate_openstack(
     }
 
 
+def _evaluate_feature_group_ablation(
+    sc_features: dict[str, pd.DataFrame],
+    smoke: bool,
+) -> list[dict[str, Any]]:
+    """Run incremental and leave-one-group-out LOSO feature-group ablation across the 5 scenarios."""
+    if not sc_features:
+        return []
+
+    configs: list[tuple[str, set[str]]] = [
+        ("base_only", {"base"}),
+        ("+trend", {"base", "trend"}),
+        ("+ewma", {"base", "trend", "ewma"}),
+        ("+novelty", {"base", "trend", "ewma", "novelty"}),
+        ("+volume", {"base", "trend", "ewma", "novelty", "volume"}),
+        ("+silence", {"base", "trend", "ewma", "novelty", "volume", "silence"}),
+        ("all_groups (+neighbor)", {"base", *ABLATION_GROUP_ORDER}),
+    ]
+    for grp in ABLATION_GROUP_ORDER:
+        configs.append((f"without_{grp}", {"base", *(g for g in ABLATION_GROUP_ORDER if g != grp)}))
+
+    results: list[dict[str, Any]] = []
+    for name, grp_set in configs:
+        y_all: list[int] = []
+        p_all: list[float] = []
+        pred_all: list[int] = []
+        for cid in sorted(sc_features.keys()):
+            cur_df = sc_features[cid].copy()
+            other_dfs = [df for k, df in sc_features.items() if k != cid]
+            train_other = pd.concat(other_dfs, ignore_index=True)
+            if "exclude_from_training" in train_other.columns:
+                train_other = train_other[train_other["exclude_from_training"] == 0].copy()
+            agent = PredictorAgent(
+                n_estimators=10 if smoke else 50,
+                min_child_samples=5 if smoke else 10,
+                enabled_groups=grp_set,
+            )
+            agent.fit(train_other, train_other["y_horizon_15m"].astype(int))
+            probs = agent.predict_proba_frame(cur_df, horizon=15, calibrated=True)
+            cur_df["_p"] = probs
+            eval_sub = cur_df[cur_df["is_fault_active"] == 0] if "is_fault_active" in cur_df.columns else cur_df
+            w_agg = eval_sub.groupby("window_index", as_index=False).agg(
+                y=("y_horizon_15m", "max"),
+                p=("_p", "max"),
+            )
+            y_all.extend(w_agg["y"].astype(int).tolist())
+            p_all.extend(w_agg["p"].astype(float).tolist())
+            pred_all.extend((w_agg["p"] >= agent.medium_threshold).astype(int).tolist())
+        m = _binary_metrics(np.array(y_all), np.array(pred_all), np.array(p_all))
+        results.append(
+            {
+                "config": name,
+                "groups": sorted(grp_set),
+                "feature_count": sum(
+                    1 for f in FEATURE_NAMES if any(f in [x[0] for x in __import__("backend.agents.predictor", fromlist=["FEATURE_GROUPS"]).FEATURE_GROUPS[g]] for g in grp_set)
+                ),
+                **m,
+            }
+        )
+    return results
+
+
 def _evaluate_scenarios_ablation(
     base_dir: Path,
     sc_agent: AnomalyAgent,
@@ -523,7 +647,7 @@ def _evaluate_scenarios_ablation(
     store: LogPulseStore | None,
     smoke: bool,
 ) -> dict[str, Any]:
-    """Table 2: Controlled 5-Scenario Ablation (Static 3σ vs Uncorrelated IF vs LogPulse 5-Agent LOSO)."""
+    """Table 2: Controlled 5-Scenario Ablation (Static 3σ vs Uncorrelated IF vs LogReg vs LogPulse 5-Agent LOSO)."""
     sc_lbl_path = base_dir / "splits" / "scenarios_labels.parquet"
     if not sc_lbl_path.exists():
         return {"status": "missing_scenarios_labels"}
@@ -569,10 +693,16 @@ def _evaluate_scenarios_ablation(
         n_wins = max(1, int(wdf["window_index"].nunique()))
         latencies_ms.append(elapsed_ms / n_wins)
 
-        lbl_sub = sc_lbl_df[sc_lbl_df["case_id"] == cid][
-            ["window_index", "service", "is_fault_active", "y_horizon_15m", "is_root_service"]
+        lbl_cols = [
+            c
+            for c in ("window_index", "service", "is_fault_active", "exclude_from_training", "y_horizon_5m", "y_horizon_15m", "y_horizon_30m", "is_root_service")
+            if c in sc_lbl_df.columns
         ]
-        sc_features[cid] = feat.merge(lbl_sub, on=["window_index", "service"], how="inner")
+        lbl_sub = sc_lbl_df[sc_lbl_df["case_id"] == cid][lbl_cols]
+        merged = feat.merge(lbl_sub, on=["window_index", "service"], how="inner")
+        if "exclude_from_training" not in merged.columns:
+            merged["exclude_from_training"] = merged["is_fault_active"]
+        sc_features[cid] = merged
         sc_findings_map[cid] = lp_findings
         sc_base_map[cid] = StaticZScoreBaseline().score_dataframe(wdf)
         sc_if_map[cid] = iforest_only_agent.score_windows(wdf)
@@ -580,13 +710,17 @@ def _evaluate_scenarios_ablation(
     all_y: list[int] = []
     base_y: list[int] = []
     if_y: list[int] = []
+    lr_y: list[int] = []
+    lr_probs: list[float] = []
     lp_y: list[int] = []
     lp_probs: list[float] = []
 
-    benign_base_fp = benign_if_fp = benign_lp_fp = benign_total = 0
+    benign_base_fp = benign_if_fp = benign_lr_fp = benign_lp_fp = benign_total = 0
     lead_base: list[float] = []
     lead_if: list[float] = []
+    lead_lr: list[float] = []
     lead_lp: list[float] = []
+    ttf_abs_errors: list[float] = []
     rca_hits = 0
     rca_total = 0
     per_scenario: list[dict[str, Any]] = []
@@ -597,10 +731,24 @@ def _evaluate_scenarios_ablation(
 
         other_dfs = [df for k, df in sc_features.items() if k != cid]
         loso_pred = PredictorAgent(n_estimators=10 if smoke else 60, min_child_samples=5 if smoke else 10)
+        lr_pipe = None
         if other_dfs:
             train_other = pd.concat(other_dfs, ignore_index=True)
-            loso_pred.fit(train_other, train_other["y_horizon_15m"].astype(int))
-        cur_df["loso_prob"] = loso_pred.predict_proba_frame(cur_df)
+            train_other = train_other[train_other["exclude_from_training"] == 0].copy()
+            y_h_map = {
+                h: train_other[f"y_horizon_{h}m"].astype(int)
+                for h in HORIZONS
+                if f"y_horizon_{h}m" in train_other.columns
+            }
+            loso_pred.fit(train_other, train_other["y_horizon_15m"].astype(int), y_horizons=y_h_map)
+            lr_pipe = train_logistic_baseline(train_other, train_other["y_horizon_15m"].astype(int), feature_names=loso_pred.feature_names)
+
+        cur_df["loso_prob"] = loso_pred.predict_proba_frame(cur_df, horizon=15, calibrated=True)
+        if lr_pipe is not None:
+            X_lr = cur_df[loso_pred.feature_names].astype(float).replace([np.inf, -np.inf], np.nan)
+            cur_df["lr_prob"] = lr_pipe.predict_proba(X_lr)[:, 1]
+        else:
+            cur_df["lr_prob"] = 0.0
 
         base_map = {(f.window_index, f.service): int(f.baseline_triggered) for f in sc_base_map[cid]}
         if_map = {
@@ -618,59 +766,99 @@ def _evaluate_scenarios_ablation(
 
         cur_df["base_pred"] = [base_map.get((int(w), str(s)), 0) for w, s in zip(cur_df["window_index"], cur_df["service"])]
         cur_df["if_pred"] = [if_map.get((int(w), str(s)), 0) for w, s in zip(cur_df["window_index"], cur_df["service"])]
+        cur_df["lr_pred"] = (cur_df["lr_prob"] >= 0.50).astype(int)
 
-        lp_flags: list[int] = []
-        lp_adj_probs: list[float] = []
-        for w, s, p in zip(cur_df["window_index"], cur_df["service"], cur_df["loso_prob"]):
-            a_flag, cat, a_score = lp_map.get((int(w), str(s)), (0, "NORMAL", 0.0))
-            if cat == "BENIGN_SPIKE_SUPPRESSED":
-                lp_flags.append(0)
-                lp_adj_probs.append(min(float(p), 0.15))
-            else:
-                fused_p = max(float(p), float(a_score)) if a_flag else float(p) * 0.7
-                lp_flags.append(int(a_flag == 1 or fused_p >= 0.55))
-                lp_adj_probs.append(round(min(0.99, fused_p), 4))
+        # Apply calibrated k-of-n hysteresis + cooldown + benign-burst fast path per service
+        enter_thr = getattr(loso_pred, "medium_threshold", 0.42)
+        exit_thr = max(0.20, enter_thr - 0.12)
+        cur_df = cur_df.sort_values(["service", "window_index"]).reset_index(drop=True)
+        lp_flags = np.zeros(len(cur_df), dtype=int)
+        lp_adj_probs = np.zeros(len(cur_df), dtype=float)
+        for _, sgrp in cur_df.groupby("service", sort=False):
+            idxs = sgrp.index.to_numpy()
+            s_probs = np.zeros(len(sgrp), dtype=float)
+            b_mask = np.zeros(len(sgrp), dtype=bool)
+            c_mask = np.zeros(len(sgrp), dtype=bool)
+            for pos, (w, s, p) in enumerate(zip(sgrp["window_index"], sgrp["service"], sgrp["loso_prob"])):
+                a_flag, cat, a_score = lp_map.get((int(w), str(s)), (0, "NORMAL", 0.0))
+                if cat == "BENIGN_SPIKE_SUPPRESSED":
+                    b_mask[pos] = True
+                    s_probs[pos] = min(float(p), 0.15)
+                else:
+                    if cat == "HEARTBEAT_SILENCE":
+                        c_mask[pos] = True
+                    fused_p = 0.65 * float(p) + 0.35 * float(a_score) if a_flag else float(p) * 0.85
+                    s_probs[pos] = round(min(0.985, fused_p), 4)
+            lp_adj_probs[idxs] = s_probs
+            lp_flags[idxs] = apply_alert_state_machine(
+                s_probs,
+                enter_threshold=enter_thr,
+                exit_threshold=exit_thr,
+                k=2,
+                n=3,
+                cooldown_windows=4,
+                benign_mask=b_mask,
+                critical_override_mask=c_mask,
+            )
+
         cur_df["lp_pred"] = lp_flags
         cur_df["lp_prob"] = lp_adj_probs
 
-        w_agg = cur_df.groupby("window_index", as_index=False).agg(
+        # Pre-fault evaluation excludes windows already inside active fault
+        pre_cur = cur_df[cur_df["is_fault_active"] == 0].copy()
+        w_pre = pre_cur.groupby("window_index", as_index=False).agg(
             y_horizon=("y_horizon_15m", "max"),
-            y_fault=("is_fault_active", "max"),
             base_pred=("base_pred", "max"),
             if_pred=("if_pred", "max"),
+            lr_pred=("lr_pred", "max"),
+            lr_prob=("lr_prob", "max"),
             lp_pred=("lp_pred", "max"),
             lp_prob=("lp_prob", "max"),
         )
+        all_y.extend(w_pre["y_horizon"].astype(int).tolist())
+        base_y.extend(w_pre["base_pred"].astype(int).tolist())
+        if_y.extend(w_pre["if_pred"].astype(int).tolist())
+        lr_y.extend(w_pre["lr_pred"].astype(int).tolist())
+        lr_probs.extend(w_pre["lr_prob"].astype(float).tolist())
+        lp_y.extend(w_pre["lp_pred"].astype(int).tolist())
+        lp_probs.extend(w_pre["lp_prob"].astype(float).tolist())
 
-        all_y.extend(w_agg["y_horizon"].astype(int).tolist())
-        base_y.extend(w_agg["base_pred"].astype(int).tolist())
-        if_y.extend(w_agg["if_pred"].astype(int).tolist())
-        lp_y.extend(w_agg["lp_pred"].astype(int).tolist())
-        lp_probs.extend(w_agg["lp_prob"].astype(float).tolist())
+        w_full = cur_df.groupby("window_index", as_index=False).agg(
+            y_fault=("is_fault_active", "max"),
+            base_pred=("base_pred", "max"),
+            if_pred=("if_pred", "max"),
+            lr_pred=("lr_pred", "max"),
+            lp_pred=("lp_pred", "max"),
+        )
 
         is_benign = cid == "scenario_benign_batch_burst"
         if is_benign:
-            burst_w = w_agg[(w_agg["window_index"] >= 12) & (w_agg["window_index"] <= 21)]
+            burst_w = w_full[(w_full["window_index"] >= 12) & (w_full["window_index"] <= 21)]
             benign_total += len(burst_w)
             benign_base_fp += int(burst_w["base_pred"].sum())
             benign_if_fp += int(burst_w["if_pred"].sum())
+            benign_lr_fp += int(burst_w["lr_pred"].sum())
             benign_lp_fp += int(burst_w["lp_pred"].sum())
 
-        fault_wins = w_agg.loc[w_agg["y_fault"] == 1, "window_index"]
+        fault_wins = w_full.loc[w_full["y_fault"] == 1, "window_index"]
         fail_w = int(fault_wins.min()) if not fault_wins.empty else None
-        lt_b = _compute_lead_time(set(w_agg.loc[w_agg["base_pred"] == 1, "window_index"]), fail_w)
-        lt_i = _compute_lead_time(set(w_agg.loc[w_agg["if_pred"] == 1, "window_index"]), fail_w)
-        lt_l = _compute_lead_time(set(w_agg.loc[w_agg["lp_pred"] == 1, "window_index"]), fail_w)
+        lt_b = _compute_lead_time(set(w_full.loc[w_full["base_pred"] == 1, "window_index"]), fail_w)
+        lt_i = _compute_lead_time(set(w_full.loc[w_full["if_pred"] == 1, "window_index"]), fail_w)
+        lt_lr = _compute_lead_time(set(w_full.loc[w_full["lr_pred"] == 1, "window_index"]), fail_w)
+        lt_l = _compute_lead_time(set(w_full.loc[w_full["lp_pred"] == 1, "window_index"]), fail_w)
         if lt_b is not None:
             lead_base.append(lt_b)
         if lt_i is not None:
             lead_if.append(lt_i)
+        if lt_lr is not None:
+            lead_lr.append(lt_lr)
         if lt_l is not None:
             lead_lp.append(lt_l)
 
         rca_hit = None
         pred_root = None
         true_root = None
+        scenario_ttf_errs: list[float] = []
         if fail_w is not None:
             rca_total += 1
             root_rows = cur_df[cur_df["is_root_service"] == 1]
@@ -681,6 +869,19 @@ def _evaluate_scenarios_ablation(
             if rca_hit:
                 rca_hits += 1
 
+            # Measure TTF error over pre-fault trending windows [fail_w - 8 .. fail_w - 1]
+            if true_root:
+                root_wdf = wdf[wdf["service"] == true_root].sort_values("window_index")
+                for w_eval in range(max(12, fail_w - 8), fail_w):
+                    fc = estimate_threshold_crossing_ttf(
+                        root_wdf[root_wdf["window_index"] <= w_eval],
+                        risk_level="High",
+                    )
+                    if fc.expected_minutes is not None:
+                        err = abs(fc.expected_minutes - float(fail_w - w_eval))
+                        scenario_ttf_errs.append(err)
+                        ttf_abs_errors.append(err)
+
         per_scenario.append(
             {
                 "case_id": cid,
@@ -688,8 +889,9 @@ def _evaluate_scenarios_ablation(
                 "true_root_service": true_root,
                 "predicted_root_service": pred_root,
                 "rca_top1_hit": rca_hit,
-                "lead_time_min": {"baseline": lt_b, "iforest": lt_i, "logpulse": lt_l},
-                "benign_burst_fp_windows": int(w_agg["lp_pred"].sum()) if is_benign else None,
+                "lead_time_min": {"baseline": lt_b, "iforest": lt_i, "logreg": lt_lr, "logpulse": lt_l},
+                "ttf_mae_min": round(float(np.mean(scenario_ttf_errs)), 2) if scenario_ttf_errs else None,
+                "benign_burst_fp_windows": int(w_full["lp_pred"].sum()) if is_benign else None,
             }
         )
 
@@ -713,19 +915,30 @@ def _evaluate_scenarios_ablation(
             "rca_top1_accuracy": None,
         },
         {
+            "method": "LogisticRegression Baseline (LOSO)",
+            **_binary_metrics(np.array(all_y), np.array(lr_y), np.array(lr_probs)),
+            "benign_spike_fpr": round(benign_lr_fp / benign_denom, 4),
+            "avg_lead_time_min": _avg(lead_lr),
+            "rca_top1_accuracy": None,
+        },
+        {
             "method": "LogPulse 5-Agent Pipeline (LOSO LightGBM)",
             **_binary_metrics(np.array(all_y), np.array(lp_y), np.array(lp_probs)),
             "benign_spike_fpr": round(benign_lp_fp / benign_denom, 4),
             "avg_lead_time_min": _avg(lead_lp),
+            "ttf_mae_min": _avg(ttf_abs_errors),
             "rca_top1_accuracy": round(rca_hits / max(rca_total, 1), 4),
             "p50_window_latency_ms": round(float(np.percentile(latencies_ms, 50)), 2) if latencies_ms else 0.0,
             "p95_window_latency_ms": round(float(np.percentile(latencies_ms, 95)), 2) if latencies_ms else 0.0,
         },
     ]
+    feature_group_ablation = _evaluate_feature_group_ablation(sc_features, smoke=smoke)
     return {
-        "evaluation_protocol": "Leave-One-Scenario-Out (LOSO) across 5 deterministic multi-service scenarios",
+        "evaluation_protocol": "Leave-One-Scenario-Out (LOSO) across 5 deterministic multi-service scenarios (strict pre-fault horizon)",
         "methods": comparison,
         "per_scenario": per_scenario,
+        "feature_group_ablation": feature_group_ablation,
+        "ttf_mae_min": _avg(ttf_abs_errors),
     }
 
 
@@ -740,7 +953,7 @@ def run_evaluation(
     models_dir: Path | None = None,
     db_path: Path | None = None,
 ) -> UnifiedEvalReport:
-    """Verify all 8 model checksums and run separated Real Held-Out (8 holdouts) + 5-Scenario Ablation evaluations."""
+    """Verify all model checksums and run separated Real Held-Out + 5-Scenario Ablation + Feature-Group evaluations."""
     cfg = settings or get_settings()
     base_dir = processed_dir or (cfg.data_dir / "processed" / "v2_smoke" if smoke else cfg.processed_dir)
     m_dir = models_dir or (cfg.project_root / "models" / "v2_smoke" if smoke else cfg.models_dir)
@@ -749,11 +962,13 @@ def run_evaluation(
     store = LogPulseStore(target_db) if target_db.exists() else None
     corr_agent = CorrelationAgent(topology_path=cfg.topology_path)
 
-    # Verify SHA-256 checksums for all 8 artifacts before loading
     checksum_status: dict[str, bool] = {}
     for name in ALL_MODEL_ARTIFACTS:
         p = m_dir / name
-        checksum_status[name] = verify_model_checksum(p) if p.exists() else False
+        if p.exists():
+            checksum_status[name] = verify_model_checksum(p)
+        elif name != "logreg_real_baseline.joblib":
+            checksum_status[name] = False
 
     aiops_agent = _load_anomaly_or_default(m_dir / "anomaly_aiops.joblib")
     os_agent = _load_anomaly_or_default(m_dir / "anomaly_openstack.joblib")
@@ -762,12 +977,16 @@ def run_evaluation(
     had_agent = _load_anomaly_or_default(m_dir / "anomaly_hadoop.joblib")
     sc_agent = _load_anomaly_or_default(m_dir / "anomaly_scenarios.joblib")
     pred_real = PredictorAgent.load(m_dir / "predictor_real_lgbm.joblib", verify_checksum=True)
+    pred_uni = PredictorAgent.load(m_dir / "predictor_lgbm.joblib", verify_checksum=True)
+
+    lr_path = m_dir / "logreg_real_baseline.joblib"
+    logreg_pipe = joblib.load(lr_path) if (lr_path.exists() and checksum_status.get("logreg_real_baseline.joblib", False)) else None
 
     real_held_out = {
-        "aiops_single_case1_test": _evaluate_aiops_case("aiops_single_case1", base_dir, aiops_agent, pred_real, corr_agent, store, smoke),
-        "aiops_single_case2_test": _evaluate_aiops_case("aiops_single_case2", base_dir, aiops_agent, pred_real, corr_agent, store, smoke),
-        "aiops_complex_case1_test": _evaluate_aiops_case("aiops_complex_case1", base_dir, aiops_agent, pred_real, corr_agent, store, smoke),
-        "aiops_complex_case2_test": _evaluate_aiops_case("aiops_complex_case2", base_dir, aiops_agent, pred_real, corr_agent, store, smoke),
+        "aiops_single_case1_test": _evaluate_aiops_case("aiops_single_case1", base_dir, aiops_agent, pred_real, corr_agent, store, smoke, logreg_pipe=logreg_pipe),
+        "aiops_single_case2_test": _evaluate_aiops_case("aiops_single_case2", base_dir, aiops_agent, pred_real, corr_agent, store, smoke, logreg_pipe=logreg_pipe),
+        "aiops_complex_case1_test": _evaluate_aiops_case("aiops_complex_case1", base_dir, aiops_agent, pred_real, corr_agent, store, smoke, logreg_pipe=logreg_pipe),
+        "aiops_complex_case2_test": _evaluate_aiops_case("aiops_complex_case2", base_dir, aiops_agent, pred_real, corr_agent, store, smoke, logreg_pipe=logreg_pipe),
         "bgl_full_test": _evaluate_bgl(base_dir, bgl_agent, pred_real, corr_agent, smoke),
         "hdfs_v1_test": _evaluate_hdfs(base_dir, hdfs_agent, pred_real, corr_agent, smoke),
         "hadoop_jobs_test": _evaluate_hadoop(base_dir, had_agent, smoke),
@@ -775,6 +994,23 @@ def run_evaluation(
     }
 
     scenario_ablation = _evaluate_scenarios_ablation(base_dir, sc_agent, corr_agent, store, smoke)
+
+    calibration_summary = {
+        "real_predictor": {
+            **(pred_real.calibration_summary or {}),
+            "cv_summary": pred_real.cv_summary or {},
+            "high_threshold": pred_real.high_threshold,
+            "medium_threshold": pred_real.medium_threshold,
+            "horizons": sorted(list(pred_real.horizon_models.keys())) or [15],
+        },
+        "unified_predictor": {
+            **(pred_uni.calibration_summary or {}),
+            "cv_summary": pred_uni.cv_summary or {},
+            "high_threshold": pred_uni.high_threshold,
+            "medium_threshold": pred_uni.medium_threshold,
+            "horizons": sorted(list(pred_uni.horizon_models.keys())) or [15],
+        },
+    }
 
     report = UnifiedEvalReport(
         generated_at=datetime.now(timezone.utc),
@@ -793,15 +1029,17 @@ def run_evaluation(
         ablation_summary={
             "mode": "smoke" if smoke else "full",
             "sha256_verification": checksum_status,
+            "calibration_summary": calibration_summary,
             "real_held_out_benchmarks": real_held_out,
             "scenario_controlled_ablation": scenario_ablation,
+            "feature_group_ablation": scenario_ablation.get("feature_group_ablation", []),
         },
         notes=[
-            "Table 1 (Real Held-Out Benchmarks across 8 real holdouts / 5 domains) and Table 2 (5-Scenario Controlled Ablation) are strictly separated.",
+            "Strict pre-fault horizon definition (`H in {5, 15, 30}`): positive iff fault STARTS within `(t, t+H]`; windows already inside active faults are excluded from training and lead-time scoring.",
+            "Table 1 (Real Held-Out Benchmarks) and Table 2 (5-Scenario Controlled Ablation) are strictly separated.",
             "Each real domain calibrates its own AnomalyAgent on strictly fault-free train rows to prevent cross-domain baseline dilution.",
-            "Real LightGBM (`predictor_real_lgbm.joblib`) is trained exclusively on real purged train splits across all 5 real domains with native NaN routing and domain-balanced sample weights (zero test/scenario leakage).",
+            "Real LightGBM (`predictor_real_lgbm.joblib`) is trained exclusively on real purged train splits across available real domains with native NaN routing, domain-balanced sample weights, scale_pos_weight, and chronological calibration.",
             "OpenStack abnormal trace (2017-05-14) predates normal1/2 (2017-05-16..17) and lacks CPU/RAM metrics; evaluated honestly as cross-day out-of-distribution VM entity-session detection.",
-            "Hadoop has 55 total applications (11 Normal, 44 Anomalous); Normal jobs are stratified ~65%/35% across train/test with all anomalous jobs held out in test.",
             "All 5 scenario LightGBM metrics use Leave-One-Scenario-Out (LOSO) to prevent in-sample bias.",
         ],
     )

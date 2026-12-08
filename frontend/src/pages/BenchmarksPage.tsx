@@ -66,6 +66,7 @@ interface RealDisplayRow {
   stage: string;
   metrics: BinaryMetricsRow;
   highlight: boolean;
+  leadTime?: number | null;
   note: string;
 }
 
@@ -88,6 +89,19 @@ function buildRealHoldoutRows(realBench?: Record<string, RealHoldoutBench>): Rea
   }
 
   for (const [key, label, item] of orderedEntries) {
+    if (item.status === "missing_artifacts") {
+      rows.push({
+        id: `${key}-missing`,
+        dataset: label,
+        stage: "Un-ingested (raw dataset absent locally)",
+        metrics: { precision: 0, recall: 0, f1: 0, fpr: 0, tp: 0, fp: 0, fn: 0, tn: 0 },
+        highlight: false,
+        leadTime: null,
+        note: "Place raw dataset in data/raw_slices/ and run backend.ingest.cli --all",
+      });
+      continue;
+    }
+
     // Window-based holdouts (AIOpsArena single/complex, BGL)
     if (item.baseline_3sigma_window) {
       rows.push({
@@ -96,6 +110,7 @@ function buildRealHoldoutRows(realBench?: Record<string, RealHoldoutBench>): Rea
         stage: "Static 3σ Baseline",
         metrics: item.baseline_3sigma_window,
         highlight: false,
+        leadTime: item.lead_time_min?.baseline_3sigma ?? null,
         note: `${item.test_windows ?? 0} test wins (${item.fault_windows_in_test ?? 0} fault wins)`,
       });
     }
@@ -113,7 +128,19 @@ function buildRealHoldoutRows(realBench?: Record<string, RealHoldoutBench>): Rea
         stage: "LogPulse Agent 2 (Anomaly + RCA)",
         metrics: item.logpulse_anomaly_window,
         highlight: true,
+        leadTime: item.lead_time_min?.logpulse_anomaly ?? null,
         note: rcaText,
+      });
+    }
+    if (item.logistic_regression_h15m) {
+      rows.push({
+        id: `${key}-logreg`,
+        dataset: label,
+        stage: "LogisticRegression Baseline (H=15m)",
+        metrics: item.logistic_regression_h15m,
+        highlight: false,
+        leadTime: null,
+        note: "Linear baseline on strict pre-fault horizon",
       });
     }
     if (item.logpulse_predictor_lgbm_h15m && !item.logpulse_ch3_markov_entity) {
@@ -122,8 +149,9 @@ function buildRealHoldoutRows(realBench?: Record<string, RealHoldoutBench>): Rea
         dataset: label,
         stage: "LogPulse Real LightGBM (H=15m)",
         metrics: item.logpulse_predictor_lgbm_h15m,
-        highlight: key === "bgl_full_test" || key === "aiops_single_case2_test",
-        note: "5-domain LightGBM (native NaN, zero test leakage)",
+        highlight: true,
+        leadTime: item.lead_time_min?.logpulse_predictor_h15m ?? null,
+        note: "Calibrated multi-domain LightGBM (strict pre-fault)",
       });
     }
 
@@ -137,6 +165,7 @@ function buildRealHoldoutRows(realBench?: Record<string, RealHoldoutBench>): Rea
         stage: "Static 3σ Baseline (Entity)",
         metrics: item.baseline_3sigma_entity,
         highlight: false,
+        leadTime: null,
         note: `${item.baseline_3sigma_entity.tp} / ${trueAnom} anomalous entities (${totalEnt.toLocaleString()} total)`,
       });
     }
@@ -149,6 +178,7 @@ function buildRealHoldoutRows(realBench?: Record<string, RealHoldoutBench>): Rea
         stage: "LogPulse Ch3 Markov + Lifecycle",
         metrics: item.logpulse_ch3_markov_entity,
         highlight: true,
+        leadTime: null,
         note: `${detAnom.toLocaleString()} / ${trueAnom.toLocaleString()} anomalous entities detected`,
       });
     }
@@ -166,6 +196,8 @@ export function BenchmarksPage({ health, latestTrace }: BenchmarksPageProps) {
     evalReport?.ablation_summary.scenario_controlled_ablation?.methods ?? evalReport?.models ?? [];
   const realBench = evalReport?.ablation_summary.real_held_out_benchmarks;
   const realRows = buildRealHoldoutRows(realBench);
+  const calSummary = evalReport?.ablation_summary.calibration_summary;
+  const groupAblation = evalReport?.ablation_summary.feature_group_ablation ?? [];
   const shaMap = evalReport?.ablation_summary.sha256_verification ?? {};
   const allShaOk =
     health?.sha256_verified ??
@@ -176,7 +208,9 @@ export function BenchmarksPage({ health, latestTrace }: BenchmarksPageProps) {
       ? "Static 3σ"
       : m.method.includes("IsolationForest")
         ? "Uncorrelated IF"
-        : "LogPulse 5-Agent",
+        : m.method.includes("LogisticRegression")
+          ? "LogReg"
+          : "LogPulse 5-Agent",
     F1: Number((m.f1 * 100).toFixed(1)),
     Recall: Number((m.recall * 100).toFixed(1)),
     "Benign FPR": Number((m.benign_spike_fpr * 100).toFixed(1)),
@@ -221,6 +255,7 @@ export function BenchmarksPage({ health, latestTrace }: BenchmarksPageProps) {
                         <TableCell align="right">F1</TableCell>
                         <TableCell align="right">Benign FPR</TableCell>
                         <TableCell align="right">Avg Lead-Time</TableCell>
+                        <TableCell align="right">TTF MAE</TableCell>
                         <TableCell align="right">RCA Top-1</TableCell>
                       </TableRow>
                     </TableHead>
@@ -251,6 +286,11 @@ export function BenchmarksPage({ health, latestTrace }: BenchmarksPageProps) {
                             </TableCell>
                             <TableCell align="right">
                               {m.avg_lead_time_min !== null ? `${m.avg_lead_time_min.toFixed(1)}m` : "—"}
+                            </TableCell>
+                            <TableCell align="right">
+                              {m.ttf_mae_min !== null && m.ttf_mae_min !== undefined
+                                ? `${m.ttf_mae_min.toFixed(2)}m`
+                                : "—"}
                             </TableCell>
                             <TableCell align="right">{pct(m.rca_top1_accuracy)}</TableCell>
                           </TableRow>
@@ -313,31 +353,41 @@ export function BenchmarksPage({ health, latestTrace }: BenchmarksPageProps) {
                   <TableCell align="right">F1</TableCell>
                   <TableCell align="right">FPR</TableCell>
                   <TableCell align="right">AUROC</TableCell>
+                  <TableCell align="right">Lead-Time</TableCell>
                   <TableCell>RCA / Detection Highlight</TableCell>
                 </TableRow>
               </TableHead>
               <TableBody>
-                {realRows.map((row) => (
-                  <TableRow
-                    key={row.id}
-                    sx={{ bgcolor: row.highlight ? "action.selected" : undefined }}
-                  >
-                    <TableCell sx={{ fontWeight: row.highlight ? 600 : 400 }}>{row.dataset}</TableCell>
-                    <TableCell sx={{ fontWeight: row.highlight ? 600 : 400 }}>{row.stage}</TableCell>
-                    <TableCell align="right">{pct(row.metrics.precision)}</TableCell>
-                    <TableCell align="right" sx={{ fontWeight: row.highlight ? 600 : 400 }}>
-                      {pct(row.metrics.recall)}
-                    </TableCell>
-                    <TableCell align="right" sx={{ fontWeight: row.highlight ? 600 : 400 }}>
-                      {pct(row.metrics.f1)}
-                    </TableCell>
-                    <TableCell align="right">{pct(row.metrics.fpr)}</TableCell>
-                    <TableCell align="right" sx={{ fontWeight: row.highlight ? 600 : 400 }}>
-                      {fmtAuroc(row.metrics.auroc)}
-                    </TableCell>
-                    <TableCell>{row.note}</TableCell>
-                  </TableRow>
-                ))}
+                {realRows.map((row) => {
+                  const isMissing = row.stage.startsWith("Un-ingested");
+                  return (
+                    <TableRow
+                      key={row.id}
+                      sx={{
+                        bgcolor: row.highlight ? "action.selected" : undefined,
+                        opacity: isMissing ? 0.65 : 1,
+                      }}
+                    >
+                      <TableCell sx={{ fontWeight: row.highlight ? 600 : 400 }}>{row.dataset}</TableCell>
+                      <TableCell sx={{ fontWeight: row.highlight ? 600 : 400 }}>{row.stage}</TableCell>
+                      <TableCell align="right">{isMissing ? "—" : pct(row.metrics.precision)}</TableCell>
+                      <TableCell align="right" sx={{ fontWeight: row.highlight ? 600 : 400 }}>
+                        {isMissing ? "—" : pct(row.metrics.recall)}
+                      </TableCell>
+                      <TableCell align="right" sx={{ fontWeight: row.highlight ? 600 : 400 }}>
+                        {isMissing ? "—" : pct(row.metrics.f1)}
+                      </TableCell>
+                      <TableCell align="right">{isMissing ? "—" : pct(row.metrics.fpr)}</TableCell>
+                      <TableCell align="right" sx={{ fontWeight: row.highlight ? 600 : 400 }}>
+                        {isMissing ? "—" : fmtAuroc(row.metrics.auroc)}
+                      </TableCell>
+                      <TableCell align="right">
+                        {row.leadTime !== null && row.leadTime !== undefined ? `${row.leadTime.toFixed(1)}m` : "—"}
+                      </TableCell>
+                      <TableCell>{row.note}</TableCell>
+                    </TableRow>
+                  );
+                })}
               </TableBody>
             </Table>
           </TableContainer>
@@ -366,7 +416,101 @@ export function BenchmarksPage({ health, latestTrace }: BenchmarksPageProps) {
         </Stack>
       </Paper>
 
-      {/* Section C: System Health, Edge Footprint & Pipeline Trace */}
+      {/* Section C: Calibration Summary & Feature-Group Ablation */}
+      {(calSummary || groupAblation.length > 0) && (
+        <Paper sx={{ p: 2.5 }}>
+          <Stack spacing={2}>
+            <Box>
+              <Typography variant="h6">
+                Section C — Predictor Calibration &amp; Feature-Group Ablation
+              </Typography>
+              <Typography variant="caption" color="text.secondary">
+                Out-of-fold chronological Platt/Isotonic calibration, precision/FAP-targeted thresholds, and modular feature-group contributions
+              </Typography>
+            </Box>
+
+            {calSummary && (
+              <Grid container spacing={2}>
+                {[
+                  { title: "Real Multi-Domain Predictor (H=5/15/30m)", item: calSummary.real_predictor },
+                  { title: "Unified Runtime Predictor (H=5/15/30m)", item: calSummary.unified_predictor },
+                ].map(
+                  ({ title, item }) =>
+                    item && (
+                      <Grid key={title} size={{ xs: 12, md: 6 }}>
+                        <Paper variant="outlined" sx={{ p: 1.75 }}>
+                          <Typography variant="subtitle2">{title}</Typography>
+                          <Stack direction="row" spacing={1} flexWrap="wrap" useFlexGap sx={{ mt: 1 }}>
+                            <Chip size="small" label={`Method: ${item.method ?? "—"}`} />
+                            {item.oof_auroc !== undefined && (
+                              <Chip size="small" color="primary" variant="outlined" label={`OOF AUROC: ${item.oof_auroc.toFixed(3)}`} />
+                            )}
+                            <Chip
+                              size="small"
+                              variant="outlined"
+                              label={`Brier: ${item.brier_before?.toFixed(4) ?? "—"} → ${item.brier_after?.toFixed(4) ?? "—"}`}
+                            />
+                            <Chip
+                              size="small"
+                              variant="outlined"
+                              label={`ECE: ${item.ece_before?.toFixed(4) ?? "—"} → ${item.ece_after?.toFixed(4) ?? "—"}`}
+                            />
+                            <Chip
+                              size="small"
+                              color="warning"
+                              variant="outlined"
+                              label={`Med ≥ ${pct(item.medium_threshold)} · High ≥ ${pct(item.high_threshold)}`}
+                            />
+                          </Stack>
+                        </Paper>
+                      </Grid>
+                    )
+                )}
+              </Grid>
+            )}
+
+            {groupAblation.length > 0 && (
+              <TableContainer sx={{ border: 1, borderColor: "divider", borderRadius: 2 }}>
+                <Table size="small" aria-label="Feature group ablation">
+                  <TableHead>
+                    <TableRow>
+                      <TableCell>Feature Configuration</TableCell>
+                      <TableCell align="right">Features</TableCell>
+                      <TableCell align="right">Precision</TableCell>
+                      <TableCell align="right">Recall</TableCell>
+                      <TableCell align="right">F1</TableCell>
+                      <TableCell align="right">FPR</TableCell>
+                      <TableCell align="right">AUROC</TableCell>
+                      <TableCell align="right">PR-AUC</TableCell>
+                    </TableRow>
+                  </TableHead>
+                  <TableBody>
+                    {groupAblation.map((g) => (
+                      <TableRow
+                        key={g.config}
+                        sx={{ bgcolor: g.config.startsWith("all_groups") ? "action.selected" : undefined }}
+                      >
+                        <TableCell sx={{ fontWeight: g.config.startsWith("all_groups") ? 600 : 400 }}>
+                          {g.config}
+                        </TableCell>
+                        <TableCell align="right">{g.feature_count}</TableCell>
+                        <TableCell align="right">{pct(g.precision)}</TableCell>
+                        <TableCell align="right">{pct(g.recall)}</TableCell>
+                        <TableCell align="right">{pct(g.f1)}</TableCell>
+                        <TableCell align="right">{pct(g.fpr)}</TableCell>
+                        <TableCell align="right">{fmtAuroc(g.auroc)}</TableCell>
+                        <TableCell align="right">{fmtAuroc(g.pr_auc)}</TableCell>
+                      </TableRow>
+                    ))}
+                  </TableBody>
+                </Table>
+              </TableContainer>
+            )}
+          </Stack>
+        </Paper>
+      )}
+
+      {/* Section D: System Health, Edge Footprint & Pipeline Trace */}
       <Paper sx={{ p: 2.5 }}>
         <Stack spacing={2}>
           <Stack
@@ -376,7 +520,7 @@ export function BenchmarksPage({ health, latestTrace }: BenchmarksPageProps) {
             gap={1.5}
           >
             <Box>
-              <Typography variant="h6">Section C — System Health, Edge Footprint & Pipeline Trace</Typography>
+              <Typography variant="h6">Section D — System Health, Edge Footprint & Pipeline Trace</Typography>
               <Typography variant="caption" color="text.secondary">
                 Live runtime instrumentation targeting 1 CPU / 512 MB edge gateway container envelope
               </Typography>

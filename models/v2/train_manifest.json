@@ -1,76 +1,87 @@
 {
   "mode": "full",
-  "generated_at": "2026-12-08T05:29:38.877554Z",
-  "models_dir": "S:\\Y4\\S8\\Bosch Hackathon\\models\\v2",
+  "generated_at": "2026-12-08T07:44:53.465501Z",
+  "models_dir": "C:\\My Space\\Web Dev\\Projects\\Projs\\LogPulse\\v2\\LogPulse_BoschHackathon\\models\\v2",
   "artifacts": {
     "anomaly_aiops.joblib": {
-      "status": "trained",
-      "clean_rows": 17568,
-      "fused_threshold": 0.6937
+      "status": "cached"
     },
     "anomaly_openstack.joblib": {
-      "status": "trained",
-      "clean_windows": 6536,
-      "clean_sessions": 1872,
-      "entity_threshold": 5.0
+      "status": "cached"
     },
     "anomaly_bgl.joblib": {
-      "status": "trained",
-      "clean_rows": 151190,
-      "fused_threshold": 0.7918
+      "status": "cached"
     },
     "anomaly_hdfs.joblib": {
-      "status": "trained",
-      "clean_windows": 3735,
-      "clean_normal_sessions": 333623,
-      "entity_threshold": 5.0,
-      "fused_threshold": 0.85
+      "status": "cached"
     },
     "anomaly_hadoop.joblib": {
-      "status": "trained",
-      "clean_windows": 2984,
-      "clean_normal_sessions": 7,
-      "entity_threshold": 5.8678,
-      "fused_threshold": 0.55
+      "status": "cached"
     },
     "anomaly_scenarios.joblib": {
-      "status": "trained",
-      "clean_warmup_rows": 160,
-      "fused_threshold": 0.55
+      "status": "cached"
     },
     "predictor_real_lgbm.joblib": {
       "status": "trained",
-      "rows": 194633,
-      "positives": 4451,
+      "rows": 4158,
+      "positives": 45,
       "domains": {
         "aiops": {
-          "rows": 18855,
-          "positives": 364
-        },
-        "bgl": {
-          "rows": 164890,
-          "positives": 2407
-        },
-        "hdfs": {
-          "rows": 5706,
-          "positives": 848
-        },
-        "hadoop": {
-          "rows": 3638,
-          "positives": 832
-        },
-        "openstack": {
-          "rows": 1544,
-          "positives": 0
+          "rows": 4158,
+          "positives": 45
         }
       },
-      "model_variant": "lightgbm"
+      "model_variant": "lightgbm",
+      "cv_summary": {
+        "folds_evaluated": 2,
+        "cv_auroc_mean": 0.3546,
+        "cv_pr_auc_mean": 0.0114
+      },
+      "calibration_summary": {
+        "method": "platt",
+        "oof_auroc": 0.8683,
+        "calibration_rows": 4158,
+        "calibration_positives": 45,
+        "brier_before": 0.0167,
+        "brier_after": 0.0102,
+        "ece_before": 0.0277,
+        "ece_after": 0.0019,
+        "high_threshold": 0.25,
+        "medium_threshold": 0.135,
+        "threshold_selection": "max_f1_fallback",
+        "cal_high_precision": 0.0,
+        "cal_high_fap_per_hour": 0.044
+      }
+    },
+    "logreg_real_baseline.joblib": {
+      "status": "trained",
+      "rows": 4158
     },
     "predictor_lgbm.joblib": {
       "status": "trained",
-      "rows": 195113,
-      "positives": 4711,
-      "model_variant": "lightgbm"
+      "rows": 4554,
+      "positives": 221,
+      "model_variant": "lightgbm",
+      "cv_summary": {
+        "folds_evaluated": 2,
+        "cv_auroc_mean": 0.4716,
+        "cv_pr_auc_mean": 0.0876
+      },
+      "calibration_summary": {
+        "method": "platt",
+        "oof_auroc": 0.8286,
+        "calibration_rows": 4554,
+        "calibration_positives": 221,
+        "brier_before": 0.0525,
+        "brier_after": 0.043,
+        "ece_before": 0.0369,
+        "ece_after": 0.0093,
+        "high_threshold": 0.25,
+        "medium_threshold": 0.086,
+        "threshold_selection": "max_f1_fallback",
+        "cal_high_precision": 0.2426,
+        "cal_high_fap_per_hour": 1.426
+      }
     }
   },
   "sha256sums": {
@@ -79,9 +90,10 @@
     "anomaly_hadoop.joblib": "0a1c9f3900c24e38587b7fb26a66626fdc280fab754785c52ca0650fdf2cad62",
     "anomaly_hdfs.joblib": "a5245ddaaceceefc9901cff6c91ca9a7f0405f1c0aec6c6657b5aa6188de7a1f",
     "anomaly_openstack.joblib": "e3d8767b7441486440c1a5a1dc9e20a24d1718254686c40cf34dbfce5ad87e8b",
-    "anomaly_scenarios.joblib": "74f4d4c02292411ffdeef24ab6d30e45064888d3a4ae1adadb5b22406fc5cd0e",
-    "predictor_lgbm.joblib": "4f8a463d3207c2906e3967e6b49e6938257a273258d7fc1e89833e3a4263d03a",
-    "predictor_real_lgbm.joblib": "9577612e35070d6d6751a29cb766637a8589b3c62ecfd49342f54c013fca1986"
+    "anomaly_scenarios.joblib": "cae6a5427d4bda47224b5aa66337ce907c586d239cd7880197b22e14a671e44a",
+    "logreg_real_baseline.joblib": "756ba6794ff931c73e3451472264a8d97876f7aeb95c7dcf8f0e0b9a5975380b",
+    "predictor_lgbm.joblib": "fb05499493c427423c01120fec967cf3d30c4611f7b47557302498a39f702a2c",
+    "predictor_real_lgbm.joblib": "2b93292adeba0b847112f6fbabef41af3a7601a2de5d65a9462bae9e786a1201"
   },
-  "elapsed_s": 41.6
+  "elapsed_s": 30.81
 }

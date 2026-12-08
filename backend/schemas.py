@@ -143,21 +143,38 @@ class ShapDriver(BaseModel):
     display_name: str
     value: float | None = None
     shap_impact: float
+    group: str | None = None
+
+
+class ShapGroupImpact(BaseModel):
+    """Aggregated exact TreeSHAP attribution for a human-readable feature group."""
+
+    group: str
+    total_shap_impact: float
+    feature_count: int = 0
+    top_features: list[str] = Field(default_factory=list)
 
 
 class FailurePrediction(BaseModel):
-    """Failure probability, risk tier, TTF, and SHAP attributions from Agent 4."""
+    """Failure probability, risk tier, TTF range, and SHAP attributions from Agent 4."""
 
     incident_id: str
     target_service: str
     affected_services: list[str] = Field(default_factory=list)
     failure_probability: float = Field(ge=0.0, le=1.0)
+    raw_probability: float | None = Field(default=None, ge=0.0, le=1.0)
     risk_level: RiskLevel
     ttf_minutes: float | None = None
+    ttf_low_minutes: float | None = None
+    ttf_high_minutes: float | None = None
     ttf_metric: str | None = None
+    ttf_status: str = "no trend"
+    horizon_probabilities: dict[str, float] = Field(default_factory=dict)
+    alert_active: bool = False
     risk_pattern: str = "nominal"
     model_variant: str = "lightgbm"
     shap_drivers: list[ShapDriver] = Field(default_factory=list)
+    shap_groups: list[ShapGroupImpact] = Field(default_factory=list)
     explanation: str = ""
 
 
@@ -241,6 +258,31 @@ class TimeSeriesResponse(BaseModel):
     services: list[str] = Field(default_factory=list)
     available_metrics: list[str] = Field(default_factory=list)
     points: list[TimeSeriesPoint] = Field(default_factory=list)
+
+
+class RiskTimelinePoint(BaseModel):
+    """Single window point on the causal failure-risk trajectory."""
+
+    window_index: int
+    timestamp: datetime
+    service: str
+    failure_probability: float = Field(ge=0.0, le=1.0)
+    risk_level: RiskLevel = "Low"
+    alert_fired: bool = False
+    is_anomalous: bool = False
+
+
+class RiskTimelineResponse(BaseModel):
+    """Case-level causal risk-over-time trajectory with fault and early-alert markers."""
+
+    case_id: str
+    target_service: str
+    fault_window_index: int | None = None
+    first_alert_window: int | None = None
+    lead_time_minutes: float | None = None
+    high_threshold: float = 0.70
+    medium_threshold: float = 0.40
+    points: list[RiskTimelinePoint] = Field(default_factory=list)
 
 
 class TopTemplateCount(BaseModel):

@@ -139,6 +139,14 @@ export interface ShapDriver {
   display_name: string;
   value: number | null;
   shap_impact: number;
+  group?: string | null;
+}
+
+export interface ShapGroupImpact {
+  group: string;
+  total_shap_impact: number;
+  feature_count: number;
+  top_features: string[];
 }
 
 export interface FailurePrediction {
@@ -146,12 +154,19 @@ export interface FailurePrediction {
   target_service: string;
   affected_services: string[];
   failure_probability: number;
+  raw_probability?: number | null;
   risk_level: RiskLevel;
   ttf_minutes: number | null;
+  ttf_low_minutes?: number | null;
+  ttf_high_minutes?: number | null;
   ttf_metric: string | null;
+  ttf_status?: string;
+  horizon_probabilities?: Record<string, number>;
+  alert_active?: boolean;
   risk_pattern: string;
   model_variant: string;
   shap_drivers: ShapDriver[];
+  shap_groups?: ShapGroupImpact[];
   explanation: string;
 }
 
@@ -214,6 +229,27 @@ export interface TimeSeriesResponse {
   points: TimeSeriesPoint[];
 }
 
+export interface RiskTimelinePoint {
+  window_index: number;
+  timestamp: string;
+  service: string;
+  failure_probability: number;
+  risk_level: RiskLevel;
+  alert_fired: boolean;
+  is_anomalous: boolean;
+}
+
+export interface RiskTimelineResponse {
+  case_id: string;
+  target_service: string;
+  fault_window_index: number | null;
+  first_alert_window: number | null;
+  lead_time_minutes: number | null;
+  high_threshold: number;
+  medium_threshold: number;
+  points: RiskTimelinePoint[];
+}
+
 export interface TopTemplateCount {
   template_id: string;
   template_text: string;
@@ -257,6 +293,7 @@ export interface ScenarioAblationMethod extends BinaryMetricsRow {
   method: string;
   benign_spike_fpr: number;
   avg_lead_time_min: number | null;
+  ttf_mae_min?: number | null;
   rca_top1_accuracy: number | null;
   p50_window_latency_ms?: number;
   p95_window_latency_ms?: number;
@@ -264,6 +301,7 @@ export interface ScenarioAblationMethod extends BinaryMetricsRow {
 
 export interface RealAIOpsBench {
   case_id: string;
+  status?: string;
   split?: string;
   test_windows?: number;
   test_service_rows?: number;
@@ -273,6 +311,12 @@ export interface RealAIOpsBench {
   logpulse_anomaly_service_horizon?: BinaryMetricsRow;
   logpulse_predictor_lgbm_h15m?: BinaryMetricsRow;
   logpulse_predictor_lgbm_window_h15m?: BinaryMetricsRow;
+  logistic_regression_h15m?: BinaryMetricsRow;
+  lead_time_min?: {
+    baseline_3sigma?: number | null;
+    logpulse_anomaly?: number | null;
+    logpulse_predictor_h15m?: number | null;
+  };
   rca?: {
     true_root_service: string | null;
     predicted_root_service: string | null;
@@ -282,6 +326,34 @@ export interface RealAIOpsBench {
     episodes_top1_hits?: number;
     episodes_in_affected?: number;
   };
+}
+
+export interface CalibrationModelSummary {
+  method?: string;
+  oof_auroc?: number;
+  calibration_rows?: number;
+  calibration_positives?: number;
+  brier_before?: number;
+  brier_after?: number;
+  ece_before?: number;
+  ece_after?: number;
+  high_threshold?: number;
+  medium_threshold?: number;
+  threshold_selection?: string;
+  cal_high_precision?: number;
+  cal_high_fap_per_hour?: number;
+  horizons?: number[];
+  cv_summary?: {
+    folds_evaluated?: number;
+    cv_auroc_mean?: number | null;
+    cv_pr_auc_mean?: number | null;
+  };
+}
+
+export interface FeatureGroupAblationRow extends BinaryMetricsRow {
+  config: string;
+  groups: string[];
+  feature_count: number;
 }
 
 export interface RealEntityBench {
@@ -307,18 +379,25 @@ export interface UnifiedEvalReport {
   ablation_summary: {
     mode?: string;
     sha256_verification?: Record<string, boolean>;
+    calibration_summary?: {
+      real_predictor?: CalibrationModelSummary;
+      unified_predictor?: CalibrationModelSummary;
+    };
     real_held_out_benchmarks?: Record<string, RealHoldoutBench>;
     scenario_controlled_ablation?: {
       evaluation_protocol?: string;
       methods?: ScenarioAblationMethod[];
+      ttf_mae_min?: number | null;
       per_scenario?: Array<{
         case_id: string;
         failure_window: number | null;
         true_root_service: string | null;
         predicted_root_service: string | null;
         rca_top1_hit: boolean | null;
+        ttf_mae_min?: number | null;
       }>;
     };
+    feature_group_ablation?: FeatureGroupAblationRow[];
   };
   notes: string[];
 }

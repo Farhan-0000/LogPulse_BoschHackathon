@@ -5,6 +5,7 @@ import type {
   HealthResponse,
   IncidentSnapshot,
   LogSearchResponse,
+  RiskTimelineResponse,
   RuntimeConfigPatch,
   SystemTelemetry,
   TimeSeriesResponse,
@@ -92,6 +93,24 @@ export function useTimeSeries(
     queryFn: ({ signal }) =>
       apiFetch<TimeSeriesResponse>(
         `/api/cases/${encodeURIComponent(caseId!)}/timeseries?${params.toString()}`,
+        { signal }
+      ),
+    enabled: Boolean(caseId),
+    placeholderData: keepPreviousData,
+    staleTime: 30_000,
+  });
+}
+
+export function useRiskTimeline(caseId: string | null, service?: string, limit = 500) {
+  const params = new URLSearchParams();
+  if (service) params.set("service", service);
+  params.set("limit", String(limit));
+
+  return useQuery({
+    queryKey: ["risk-timeline", caseId, service || "all", limit],
+    queryFn: ({ signal }) =>
+      apiFetch<RiskTimelineResponse>(
+        `/api/cases/${encodeURIComponent(caseId!)}/risk-timeline?${params.toString()}`,
         { signal }
       ),
     enabled: Boolean(caseId),

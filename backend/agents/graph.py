@@ -26,12 +26,18 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, TypedDict
 
+import numpy as np
 import pandas as pd
 
 from backend.agents.advisor import AdvisorAgent
 from backend.agents.anomaly import AnomalyAgent
 from backend.agents.correlation import CorrelationAgent
-from backend.agents.predictor import PredictorAgent
+from backend.agents.predictor import (
+    PredictorAgent,
+    apply_alert_state_machine,
+    build_predictor_feature_frame,
+    risk_level_from_probability,
+)
 from backend.agents.safety import SafetyValidator
 from backend.config import Settings, get_settings
 from backend.ingest.features import dataframe_to_telemetry_windows
@@ -47,6 +53,8 @@ from backend.schemas import (
     IncidentSnapshot,
     NormalizedLogEvent,
     RemediationAction,
+    RiskTimelinePoint,
+    RiskTimelineResponse,
     ServiceNodeHealth,
     TelemetryWindow,
 )
@@ -790,4 +798,138 @@ class LogPulseOrchestrator:
             air_gap_mode=air_gap_mode,
             ollama_model=ollama_model,
             ollama_timeout_seconds=ollama_timeout_seconds,
+        )
+
+    def compute_risk_timeline(
+        self,
+        case_id: str,
+        service: str | None = None,
+        limit: int = 500,
+    ) -> RiskTimelineResponse:
+        """Compute causal risk-over-time trajectory, alert state machine triggers, and pre-fault lead time."""
+        entry = self.get_case_entry(case_id)
+        wdf = entry.windows_df
+        if wdf.empty:
+            return RiskTimelineResponse(
+                case_id=case_id,
+                target_service=service or "cluster",
+                fault_window_index=entry.summary.failure_window_index,
+                high_threshold=self.predictor_agent.high_threshold,
+                medium_threshold=self.predictor_agent.medium_threshold,
+            )
+
+        # Bound very large traces (>5000 windows) around the interesting active region or stride cleanly
+        if len(wdf) > 25_000 and entry.findings_df is not None:
+            sub_f = entry.findings_df
+            hi_w = sub_f.loc[sub_f["is_anomalous"] == 1, "window_index"]
+            center_w = int(hi_w.iloc[0]) if not hi_w.empty else int(wdf["window_index"].max())
+            w_lo = max(0, center_w - 150)
+            w_hi = center_w + 150
+            wdf_use = wdf[(wdf["window_index"] >= w_lo) & (wdf["window_index"] <= w_hi)].copy()
+            findings_input: Any = sub_f[(sub_f["window_index"] >= w_lo) & (sub_f["window_index"] <= w_hi)].copy()
+            benign_set: set[tuple[int, str]] = set()
+            crit_set: set[tuple[int, str]] = set()
+            anom_set = {
+                (int(r.window_index), str(r.service))
+                for r in findings_input[findings_input["is_anomalous"] == 1].itertuples(index=False)
+            }
+        else:
+            wdf_use = wdf
+            findings_input = entry.all_findings
+            benign_set = {
+                (f.window_index, f.service) for f in entry.all_findings if f.category == "BENIGN_SPIKE_SUPPRESSED"
+            }
+            crit_set = {
+                (f.window_index, f.service) for f in entry.all_findings if f.category == "HEARTBEAT_SILENCE"
+            }
+            anom_set = {(f.window_index, f.service) for f in entry.all_findings if f.is_anomalous}
+
+        feat_df = build_predictor_feature_frame(
+            wdf_use,
+            findings_input,
+            correlation_agent=self.correlation_agent,
+            service_edges=entry.edges,
+        )
+        feat_df["prob"] = self.predictor_agent.predict_proba_frame(feat_df, horizon=15, calibrated=True)
+        for idx, r in enumerate(feat_df.itertuples(index=False)):
+            if (int(r.window_index), str(r.service)) in benign_set:
+                feat_df.iloc[idx, feat_df.columns.get_loc("prob")] = min(float(feat_df.iloc[idx]["prob"]), 0.15)
+
+        hi_thr = self.predictor_agent.high_threshold
+        med_thr = self.predictor_agent.medium_threshold
+        exit_thr = max(0.20, med_thr - 0.12)
+
+        feat_df = feat_df.sort_values(["service", "window_index"]).reset_index(drop=True)
+        alerts = np.zeros(len(feat_df), dtype=int)
+        for _, sgrp in feat_df.groupby("service", sort=False):
+            idxs = sgrp.index.to_numpy()
+            b_m = np.array([(int(w), str(s)) in benign_set for w, s in zip(sgrp["window_index"], sgrp["service"])], dtype=bool)
+            c_m = np.array([(int(w), str(s)) in crit_set for w, s in zip(sgrp["window_index"], sgrp["service"])], dtype=bool)
+            alerts[idxs] = apply_alert_state_machine(
+                sgrp["prob"].to_numpy(dtype=float),
+                enter_threshold=med_thr,
+                exit_threshold=exit_thr,
+                k=2,
+                n=3,
+                cooldown_windows=4,
+                benign_mask=b_m,
+                critical_override_mask=c_m,
+            )
+        feat_df["alert_fired"] = alerts.astype(bool)
+        feat_df["is_anomalous"] = [
+            (int(w), str(s)) in anom_set for w, s in zip(feat_df["window_index"], feat_df["service"])
+        ]
+
+        ts_map = dict(
+            zip(
+                wdf_use["window_index"].astype(int).tolist(),
+                pd.to_datetime(wdf_use["window_start"], utc=True).tolist(),
+            )
+        )
+
+        if service and service in set(feat_df["service"]):
+            sub = feat_df[feat_df["service"] == service].sort_values("window_index")
+            target_svc = service
+        else:
+            # Aggregate per window taking the max-risk service at each window
+            idx_max = feat_df.groupby("window_index")["prob"].idxmax()
+            sub = feat_df.loc[idx_max].sort_values("window_index")
+            target_svc = str(sub.sort_values("prob", ascending=False)["service"].iloc[0]) if not sub.empty else "cluster"
+
+        fault_w = entry.summary.failure_window_index
+        alert_wins = sub.loc[sub["alert_fired"], "window_index"].astype(int).tolist()
+        if fault_w is not None:
+            pre_alerts = [w for w in alert_wins if max(0, fault_w - 15) <= w < fault_w]
+            first_alert_w = min(pre_alerts) if pre_alerts else None
+            lead_min = float(fault_w - first_alert_w) if first_alert_w is not None else None
+        else:
+            first_alert_w = min(alert_wins) if alert_wins else None
+            lead_min = None
+
+        if len(sub) > limit:
+            stride = max(1, len(sub) // limit)
+            sub = sub.iloc[::stride].head(limit)
+
+        points = [
+            RiskTimelinePoint(
+                window_index=int(r.window_index),
+                timestamp=pd.Timestamp(ts_map[int(r.window_index)]).to_pydatetime(),
+                service=str(r.service),
+                failure_probability=round(float(r.prob), 4),
+                risk_level=risk_level_from_probability(float(r.prob), high_threshold=hi_thr, medium_threshold=med_thr),
+                alert_fired=bool(r.alert_fired),
+                is_anomalous=bool(r.is_anomalous),
+            )
+            for r in sub.itertuples(index=False)
+        ]
+
+        return RiskTimelineResponse(
+            case_id=case_id,
+            target_service=target_svc,
+            fault_window_index=fault_w,
+            first_alert_window=first_alert_w,
+            lead_time_minutes=lead_min,
+            high_threshold=hi_thr,
+            medium_threshold=med_thr,
+            points=points,
         )

@@ -1,0 +1,261 @@
+{
+  "generated_at": "2026-12-08T06:34:01.074307Z",
+  "datasets": [
+    "aiops_single_case1_test",
+    "aiops_single_case2_test",
+    "aiops_complex_case1_test",
+    "aiops_complex_case2_test",
+    "bgl_full_test",
+    "hdfs_v1_test",
+    "hadoop_jobs_test",
+    "openstack_abnormal",
+    "5_controlled_scenarios"
+  ],
+  "models": [
+    {
+      "method": "Static 3-Sigma Threshold Baseline",
+      "precision": 0.9565,
+      "recall": 0.55,
+      "f1": 0.6984,
+      "fpr": 0.0286,
+      "tp": 44,
+      "fp": 2,
+      "fn": 36,
+      "tn": 68,
+      "benign_spike_fpr": 0.2,
+      "avg_lead_time_min": 4.5,
+      "rca_top1_accuracy": null
+    },
+    {
+      "method": "Uncorrelated IsolationForest (No Benign Gate)",
+      "precision": 0.9583,
+      "recall": 0.8625,
+      "f1": 0.9079,
+      "fpr": 0.0429,
+      "tp": 69,
+      "fp": 3,
+      "fn": 11,
+      "tn": 67,
+      "benign_spike_fpr": 0.2,
+      "avg_lead_time_min": 13.25,
+      "rca_top1_accuracy": null
+    },
+    {
+      "method": "LogPulse 5-Agent Pipeline (LOSO LightGBM)",
+      "precision": 0.8837,
+      "recall": 0.95,
+      "f1": 0.9157,
+      "fpr": 0.1429,
+      "tp": 76,
+      "fp": 10,
+      "fn": 4,
+      "tn": 60,
+      "auroc": 0.9696,
+      "pr_auc": 0.9821,
+      "benign_spike_fpr": 0.0,
+      "avg_lead_time_min": 14.0,
+      "rca_top1_accuracy": 1.0,
+      "p50_window_latency_ms": 3.46,
+      "p95_window_latency_ms": 4.27
+    }
+  ],
+  "ablation_summary": {
+    "mode": "full",
+    "sha256_verification": {
+      "anomaly_aiops.joblib": true,
+      "anomaly_openstack.joblib": true,
+      "anomaly_bgl.joblib": true,
+      "anomaly_hdfs.joblib": true,
+      "anomaly_hadoop.joblib": true,
+      "anomaly_scenarios.joblib": true,
+      "predictor_real_lgbm.joblib": true,
+      "predictor_lgbm.joblib": true
+    },
+    "real_held_out_benchmarks": {
+      "aiops_single_case1_test": {
+        "case_id": "aiops_single_case1",
+        "status": "missing_artifacts"
+      },
+      "aiops_single_case2_test": {
+        "case_id": "aiops_single_case2",
+        "status": "missing_artifacts"
+      },
+      "aiops_complex_case1_test": {
+        "case_id": "aiops_complex_case1",
+        "status": "missing_artifacts"
+      },
+      "aiops_complex_case2_test": {
+        "case_id": "aiops_complex_case2",
+        "status": "missing_artifacts"
+      },
+      "bgl_full_test": {
+        "case_id": "bgl_full",
+        "status": "missing_artifacts"
+      },
+      "hdfs_v1_test": {
+        "case_id": "hdfs_v1",
+        "status": "missing_artifacts"
+      },
+      "hadoop_jobs_test": {
+        "case_id": "hadoop_jobs",
+        "status": "missing_artifacts"
+      },
+      "openstack_abnormal": {
+        "case_id": "openstack_abnormal",
+        "evaluation_unit": "vm_instance_entity_session",
+        "total_entities": 198,
+        "true_anomalous_entities": 4,
+        "detected_anomalous_entities": 4,
+        "baseline_3sigma_entity": {
+          "precision": 0.0,
+          "recall": 0.0,
+          "f1": 0.0,
+          "fpr": 0.0,
+          "tp": 0,
+          "fp": 0,
+          "fn": 4,
+          "tn": 194
+        },
+        "logpulse_ch3_markov_entity": {
+          "precision": 0.0202,
+          "recall": 1.0,
+          "f1": 0.0396,
+          "fpr": 1.0,
+          "tp": 4,
+          "fp": 194,
+          "fn": 0,
+          "tn": 0,
+          "auroc": 0.5,
+          "pr_auc": 0.0202
+        },
+        "caveat": "openstack_abnormal.log (2017-05-14) predates openstack_normal1/2 (2017-05-16..17); CPU/RAM metrics are 100% absent (NaN). Evaluated as cross-day out-of-distribution holdout."
+      }
+    },
+    "scenario_controlled_ablation": {
+      "evaluation_protocol": "Leave-One-Scenario-Out (LOSO) across 5 deterministic multi-service scenarios",
+      "methods": [
+        {
+          "method": "Static 3-Sigma Threshold Baseline",
+          "precision": 0.9565,
+          "recall": 0.55,
+          "f1": 0.6984,
+          "fpr": 0.0286,
+          "tp": 44,
+          "fp": 2,
+          "fn": 36,
+          "tn": 68,
+          "benign_spike_fpr": 0.2,
+          "avg_lead_time_min": 4.5,
+          "rca_top1_accuracy": null
+        },
+        {
+          "method": "Uncorrelated IsolationForest (No Benign Gate)",
+          "precision": 0.9583,
+          "recall": 0.8625,
+          "f1": 0.9079,
+          "fpr": 0.0429,
+          "tp": 69,
+          "fp": 3,
+          "fn": 11,
+          "tn": 67,
+          "benign_spike_fpr": 0.2,
+          "avg_lead_time_min": 13.25,
+          "rca_top1_accuracy": null
+        },
+        {
+          "method": "LogPulse 5-Agent Pipeline (LOSO LightGBM)",
+          "precision": 0.8837,
+          "recall": 0.95,
+          "f1": 0.9157,
+          "fpr": 0.1429,
+          "tp": 76,
+          "fp": 10,
+          "fn": 4,
+          "tn": 60,
+          "auroc": 0.9696,
+          "pr_auc": 0.9821,
+          "benign_spike_fpr": 0.0,
+          "avg_lead_time_min": 14.0,
+          "rca_top1_accuracy": 1.0,
+          "p50_window_latency_ms": 3.46,
+          "p95_window_latency_ms": 4.27
+        }
+      ],
+      "per_scenario": [
+        {
+          "case_id": "scenario_benign_batch_burst",
+          "failure_window": null,
+          "true_root_service": null,
+          "predicted_root_service": null,
+          "rca_top1_hit": null,
+          "lead_time_min": {
+            "baseline": null,
+            "iforest": null,
+            "logpulse": null
+          },
+          "benign_burst_fp_windows": 2
+        },
+        {
+          "case_id": "scenario_db_pool_cascade",
+          "failure_window": 24,
+          "true_root_service": "postgres-state-db",
+          "predicted_root_service": "postgres-state-db",
+          "rca_top1_hit": true,
+          "lead_time_min": {
+            "baseline": 6.0,
+            "iforest": 12.0,
+            "logpulse": 15.0
+          },
+          "benign_burst_fp_windows": null
+        },
+        {
+          "case_id": "scenario_gateway_cache_latency",
+          "failure_window": 23,
+          "true_root_service": "redis-session-cache",
+          "predicted_root_service": "redis-session-cache",
+          "rca_top1_hit": true,
+          "lead_time_min": {
+            "baseline": 0.0,
+            "iforest": 11.0,
+            "logpulse": 11.0
+          },
+          "benign_burst_fp_windows": null
+        },
+        {
+          "case_id": "scenario_hdfs_io_storm",
+          "failure_window": 22,
+          "true_root_service": "hdfs-datanode",
+          "predicted_root_service": "hdfs-datanode",
+          "rca_top1_hit": true,
+          "lead_time_min": {
+            "baseline": 8.0,
+            "iforest": 15.0,
+            "logpulse": 15.0
+          },
+          "benign_burst_fp_windows": null
+        },
+        {
+          "case_id": "scenario_memory_leak_oom",
+          "failure_window": 25,
+          "true_root_service": "telemetry-ingest",
+          "predicted_root_service": "telemetry-ingest",
+          "rca_top1_hit": true,
+          "lead_time_min": {
+            "baseline": 4.0,
+            "iforest": 15.0,
+            "logpulse": 15.0
+          },
+          "benign_burst_fp_windows": null
+        }
+      ]
+    }
+  },
+  "notes": [
+    "Table 1 (Real Held-Out Benchmarks across 8 real holdouts / 5 domains) and Table 2 (5-Scenario Controlled Ablation) are strictly separated.",
+    "Each real domain calibrates its own AnomalyAgent on strictly fault-free train rows to prevent cross-domain baseline dilution.",
+    "Real LightGBM (`predictor_real_lgbm.joblib`) is trained exclusively on real purged train splits across all 5 real domains with native NaN routing and domain-balanced sample weights (zero test/scenario leakage).",
+    "OpenStack abnormal trace (2017-05-14) predates normal1/2 (2017-05-16..17) and lacks CPU/RAM metrics; evaluated honestly as cross-day out-of-distribution VM entity-session detection.",
+    "Hadoop has 55 total applications (11 Normal, 44 Anomalous); Normal jobs are stratified ~65%/35% across train/test with all anomalous jobs held out in test.",
+    "All 5 scenario LightGBM metrics use Leave-One-Scenario-Out (LOSO) to prevent in-sample bias."
+  ]
+}

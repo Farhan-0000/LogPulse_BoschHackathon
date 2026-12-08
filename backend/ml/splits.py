@@ -33,6 +33,7 @@ logger = logging.getLogger("backend.ml.splits")
 UUID_RE = re.compile(r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b")
 HADOOP_APP_ID_RE = re.compile(r"\b(application_\d+_\d+)\b")
 HORIZON_MINUTES = 15
+HORIZONS: tuple[int, ...] = (5, 15, 30)
 
 
 def _write_parquet(df: pd.DataFrame, path: Path) -> None:
@@ -245,8 +246,6 @@ def _build_aiops_label_sidecar(
     df["split"] = _assign_purged_chronological_split(df["window_index"], t_end, v_end)
     df["is_fault_active"] = 0
     df["is_system_fault_active"] = 0
-    df["y_horizon_15m"] = 0
-    df["y_system_horizon_15m"] = 0
     df["fault_type"] = "none"
     df["is_root_service"] = 0
 
@@ -263,20 +262,14 @@ def _build_aiops_label_sidecar(
         mapped_via_proxy = root_svc not in observed_services and root_svc in external_proxy_map
         target_svc = root_svc if root_svc in observed_services else external_proxy_map.get(root_svc, "")
         in_fault = (df["window_start"] >= f_start) & (df["window_start"] < f_end)
-        in_horizon = (df["window_start"] >= f_start - pd.Timedelta(minutes=HORIZON_MINUTES)) & (
-            df["window_start"] < f_end
-        )
 
         df.loc[in_fault, "is_system_fault_active"] = 1
-        df.loc[in_horizon, "y_system_horizon_15m"] = 1
 
         if target_svc:
             svc_fault = in_fault & (df["service"] == target_svc)
-            svc_horizon = in_horizon & (df["service"] == target_svc)
             df.loc[svc_fault, "is_fault_active"] = 1
             df.loc[svc_fault, "is_root_service"] = 1
             df.loc[svc_fault, "fault_type"] = f["failure_type"]
-            df.loc[svc_horizon, "y_horizon_15m"] = 1
 
         matching_w = df.loc[in_fault, "window_index"]
         sw = int(matching_w.min()) if not matching_w.empty else None
@@ -301,6 +294,31 @@ def _build_aiops_label_sidecar(
                     f"{case_id} fault at w={sw}..{ew} targets external `{root_svc}` (not in the 9 logged microservice streams); "
                     f"mapped to direct client `{target_svc}` as observable proxy."
                 )
+
+    # Strict pre-fault horizon labels ("fault starts within the next H minutes", excluding active fault windows)
+    df = df.sort_values(["service", "window_index"]).reset_index(drop=True)
+    for h in HORIZONS:
+        df[f"y_horizon_{h}m"] = 0
+    for _, grp in df.groupby("service", sort=False):
+        idxs = grp.index.to_numpy()
+        ts_s = _ts_to_epoch_sec(grp["window_start"])
+        act = grp["is_fault_active"].to_numpy(dtype=int)
+        h_map = _compute_strict_prefault_horizons(ts_s, act, HORIZONS)
+        for h in HORIZONS:
+            df.iloc[idxs, df.columns.get_loc(f"y_horizon_{h}m")] = h_map[h]
+
+    sys_df = df[["window_index", "window_start", "is_system_fault_active"]].drop_duplicates("window_index").sort_values("window_index")
+    sys_h_map = _compute_strict_prefault_horizons(
+        _ts_to_epoch_sec(sys_df["window_start"]),
+        sys_df["is_system_fault_active"].to_numpy(dtype=int),
+        HORIZONS,
+    )
+    for h in HORIZONS:
+        h_lookup = dict(zip(sys_df["window_index"].tolist(), sys_h_map[h].tolist()))
+        df[f"y_system_horizon_{h}m"] = df["window_index"].map(h_lookup).astype(int)
+
+    df["exclude_from_training"] = df["is_system_fault_active"].astype(int)
+    df = df.sort_values(["window_index", "service"]).reset_index(drop=True)
 
     missingness = {
         col: round(float(windows_df[col].isna().mean()), 4)
@@ -329,21 +347,46 @@ def _ts_to_epoch_sec(series: pd.Series) -> np.ndarray:
     return pd.to_datetime(series, utc=True).dt.as_unit("s").astype("int64").to_numpy()
 
 
+def _compute_strict_prefault_horizons(
+    ts_sec: np.ndarray,
+    active_flags: np.ndarray,
+    horizons: tuple[int, ...] = HORIZONS,
+) -> dict[int, np.ndarray]:
+    """Strict pre-fault horizon labels: 1 iff fault STARTS in `(t, t + H*60]` and window is NOT inside fault."""
+    n = len(ts_sec)
+    out = {h: np.zeros(n, dtype=int) for h in horizons}
+    if n == 0:
+        return out
+
+    act = np.asarray(active_flags, dtype=int)
+    onset_mask = np.zeros(n, dtype=bool)
+    for i in range(n):
+        if act[i] == 1 and (i == 0 or act[i - 1] == 0 or (ts_sec[i] - ts_sec[i - 1]) > 120):
+            onset_mask[i] = True
+
+    onset_ts = ts_sec[onset_mask]
+    if len(onset_ts) == 0:
+        return out
+
+    non_fault = act == 0
+    idx = np.searchsorted(onset_ts, ts_sec, side="right")
+    valid = non_fault & (idx < len(onset_ts))
+    valid_pos = np.where(valid)[0]
+    dt = onset_ts[idx[valid_pos]] - ts_sec[valid_pos]
+    for h in horizons:
+        h_sec = h * 60
+        out[h][valid_pos] = ((dt > 0) & (dt <= h_sec)).astype(int)
+    return out
+
+
 def _compute_timestamp_horizon_15m(
     ts_sec: np.ndarray,
     active_flags: np.ndarray,
     horizon_sec: int = HORIZON_MINUTES * 60,
 ) -> np.ndarray:
-    """For sorted timestamps `ts_sec`, return 1 if any `active_flags == 1` falls within `[t, t + horizon_sec]`."""
-    fault_ts = ts_sec[active_flags == 1]
-    if len(fault_ts) == 0:
-        return np.zeros(len(ts_sec), dtype=int)
-    idx = np.searchsorted(fault_ts, ts_sec, side="left")
-    in_bounds = idx < len(fault_ts)
-    out = np.zeros(len(ts_sec), dtype=int)
-    valid_pos = np.where(in_bounds)[0]
-    out[valid_pos] = (fault_ts[idx[valid_pos]] - ts_sec[valid_pos] <= horizon_sec).astype(int)
-    return out
+    """Backward-compatible wrapper returning strict pre-fault horizon flags for `horizon_sec`."""
+    h_min = max(1, int(round(horizon_sec / 60.0)))
+    return _compute_strict_prefault_horizons(ts_sec, active_flags, (h_min,))[h_min]
 
 
 def _build_bgl_label_sidecar(
@@ -413,23 +456,26 @@ def _build_bgl_label_sidecar(
 
     df["split"] = _assign_purged_chronological_split(df["window_index"], train_end, val_end)
 
-    # Exact timestamp lookahead H=15m per service (and system-wide)
+    # Strict pre-fault lookahead H in {5, 15, 30} per service (and system-wide)
     df = df.sort_values(["service", "window_index"]).reset_index(drop=True)
-    y_h15 = np.zeros(len(df), dtype=int)
+    for h in HORIZONS:
+        df[f"y_horizon_{h}m"] = 0
     for _, grp in df.groupby("service", sort=False):
         idxs = grp.index.to_numpy()
         ts_s = _ts_to_epoch_sec(grp["window_start"])
         act = grp["is_fault_active"].to_numpy(dtype=int)
-        y_h15[idxs] = _compute_timestamp_horizon_15m(ts_s, act)
-    df["y_horizon_15m"] = y_h15
+        h_map = _compute_strict_prefault_horizons(ts_s, act, HORIZONS)
+        for h in HORIZONS:
+            df.iloc[idxs, df.columns.get_loc(f"y_horizon_{h}m")] = h_map[h]
 
-    # System-level H=15m
     sys_df = df[["window_index", "window_start", "is_system_fault_active"]].drop_duplicates("window_index").sort_values("window_index")
     sys_ts = _ts_to_epoch_sec(sys_df["window_start"])
     sys_act = sys_df["is_system_fault_active"].to_numpy(dtype=int)
-    sys_h15 = _compute_timestamp_horizon_15m(sys_ts, sys_act)
-    sys_h15_map = dict(zip(sys_df["window_index"].tolist(), sys_h15.tolist()))
-    df["y_system_horizon_15m"] = df["window_index"].map(sys_h15_map).astype(int)
+    sys_h_map = _compute_strict_prefault_horizons(sys_ts, sys_act, HORIZONS)
+    for h in HORIZONS:
+        h_lookup = dict(zip(sys_df["window_index"].tolist(), sys_h_map[h].tolist()))
+        df[f"y_system_horizon_{h}m"] = df["window_index"].map(h_lookup).astype(int)
+    df["exclude_from_training"] = df["is_fault_active"].astype(int)
 
     df = df.sort_values(["window_index", "service"]).reset_index(drop=True)
 
@@ -521,20 +567,27 @@ def _build_hdfs_label_sidecars(
         wdf["split"] = _assign_purged_chronological_split(wdf["window_index"], max(0, max_w // 2), None)
 
     wdf = wdf.sort_values(["service", "window_index"]).reset_index(drop=True)
-    y_h15 = np.zeros(len(wdf), dtype=int)
+    for h in HORIZONS:
+        wdf[f"y_horizon_{h}m"] = 0
     for _, grp in wdf.groupby("service", sort=False):
         idxs = grp.index.to_numpy()
         ts_s = _ts_to_epoch_sec(grp["window_start"])
         act = grp["is_fault_active"].to_numpy(dtype=int)
-        y_h15[idxs] = _compute_timestamp_horizon_15m(ts_s, act)
-    wdf["y_horizon_15m"] = y_h15
+        h_map = _compute_strict_prefault_horizons(ts_s, act, HORIZONS)
+        for h in HORIZONS:
+            wdf.iloc[idxs, wdf.columns.get_loc(f"y_horizon_{h}m")] = h_map[h]
 
     sys_df = wdf[["window_index", "window_start", "is_system_fault_active"]].drop_duplicates("window_index").sort_values("window_index")
-    sys_h15 = _compute_timestamp_horizon_15m(
+    sys_h_map = _compute_strict_prefault_horizons(
         _ts_to_epoch_sec(sys_df["window_start"]),
         sys_df["is_system_fault_active"].to_numpy(dtype=int),
+        HORIZONS,
     )
-    wdf["y_system_horizon_15m"] = wdf["window_index"].map(dict(zip(sys_df["window_index"].tolist(), sys_h15.tolist()))).astype(int)
+    for h in HORIZONS:
+        wdf[f"y_system_horizon_{h}m"] = wdf["window_index"].map(
+            dict(zip(sys_df["window_index"].tolist(), sys_h_map[h].tolist()))
+        ).astype(int)
+    wdf["exclude_from_training"] = wdf["is_fault_active"].astype(int)
     wdf = wdf.sort_values(["window_index", "service"]).reset_index(drop=True)
 
     missingness = {
@@ -616,14 +669,17 @@ def _build_hadoop_label_sidecars(
     wdf["is_system_fault_active"] = w_fault
 
     wdf = wdf.sort_values(["service", "window_index"]).reset_index(drop=True)
-    y_h15 = np.zeros(len(wdf), dtype=int)
+    for h in HORIZONS:
+        wdf[f"y_horizon_{h}m"] = 0
     for _, grp in wdf.groupby("service", sort=False):
         idxs = grp.index.to_numpy()
         ts_s = _ts_to_epoch_sec(grp["window_start"])
         act = grp["is_fault_active"].to_numpy(dtype=int)
-        y_h15[idxs] = _compute_timestamp_horizon_15m(ts_s, act)
-    wdf["y_horizon_15m"] = y_h15
-    wdf["y_system_horizon_15m"] = y_h15
+        h_map = _compute_strict_prefault_horizons(ts_s, act, HORIZONS)
+        for h in HORIZONS:
+            wdf.iloc[idxs, wdf.columns.get_loc(f"y_horizon_{h}m")] = h_map[h]
+            wdf[f"y_system_horizon_{h}m"] = wdf[f"y_horizon_{h}m"]
+    wdf["exclude_from_training"] = wdf["is_fault_active"].astype(int)
     wdf = wdf.sort_values(["window_index", "service"]).reset_index(drop=True)
 
     missingness = {
@@ -711,10 +767,14 @@ def _build_openstack_label_sidecars(
             1 if (str(s), int(w)) in anom_win_pairs else 0
             for s, w in zip(w_lbl["service"], w_lbl["window_index"])
         ]
-        w_lbl["y_horizon_15m"] = [
-            1 if any((w <= aw <= w + HORIZON_MINUTES) for aw in anom_win_idxs) and split_name == "test" else 0
-            for w in w_lbl["window_index"].astype(int)
-        ]
+        w_lbl["exclude_from_training"] = w_lbl["is_fault_active"].astype(int)
+        for h in HORIZONS:
+            w_lbl[f"y_horizon_{h}m"] = [
+                1
+                if split_name == "test" and fa == 0 and any((w < aw <= w + h) for aw in anom_win_idxs)
+                else 0
+                for w, fa in zip(w_lbl["window_index"].astype(int), w_lbl["is_fault_active"].astype(int))
+            ]
         win_parts.append(w_lbl)
 
     win_df = pd.concat(win_parts, ignore_index=True) if win_parts else pd.DataFrame()
@@ -768,12 +828,18 @@ def _build_scenarios_label_sidecar(processed_dir: Path, smoke: bool) -> tuple[pd
         sub["split"] = "scenario_eval"
         if fail_w is None:
             sub["is_fault_active"] = 0
-            sub["y_horizon_15m"] = 0
+            sub["exclude_from_training"] = 0
+            for h in HORIZONS:
+                sub[f"y_horizon_{h}m"] = 0
             sub["is_root_service"] = 0
             sub["fault_type"] = ftype
         else:
             sub["is_fault_active"] = (sub["window_index"] >= fail_w).astype(int)
-            sub["y_horizon_15m"] = (sub["window_index"] >= max(10, fail_w - HORIZON_MINUTES)).astype(int)
+            sub["exclude_from_training"] = sub["is_fault_active"].astype(int)
+            for h in HORIZONS:
+                sub[f"y_horizon_{h}m"] = (
+                    (sub["window_index"] < fail_w) & (sub["window_index"] >= max(10, fail_w - h))
+                ).astype(int)
             sub["is_root_service"] = (sub["service"] == root_svc).astype(int)
             sub["fault_type"] = ftype
         parts.append(sub)
@@ -817,6 +883,10 @@ def build_all_splits(
     for cid, rel_path in aiops_specs:
         wp = base_dir / cid / "telemetry_windows.parquet"
         gt_path = cfg.raw_slices_dir / "AIOpsArena" / rel_path / "groundtruth" / "groundtruth.json"
+        if not gt_path.exists() and rel_path.parts[0] == "single":
+            fallback_gt = cfg.raw_slices_dir / "AIOpsArena" / rel_path.parts[1] / "groundtruth" / "groundtruth.json"
+            if fallback_gt.exists():
+                gt_path = fallback_gt
         if wp.exists() and gt_path.exists():
             lbl_df, stats, proxy_caveats = _build_aiops_label_sidecar(
                 pd.read_parquet(wp),

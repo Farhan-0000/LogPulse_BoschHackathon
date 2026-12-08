@@ -240,13 +240,36 @@ class Order1MarkovSequenceScorer:
                 ]
             )
 
-        rows: list[dict[str, Any]] = []
+        parsed_rows: list[tuple[Any, list[str], int, float]] = []
+        raw_nlls: list[float] = []
+        unseen_ratios: list[float] = []
         for row in sessions_df.itertuples(index=False):
             raw_seq = getattr(row, "template_sequence", "[]")
-            seq = json.loads(raw_seq) if isinstance(raw_seq, str) else list(raw_seq)
+            seq = [str(t) for t in (json.loads(raw_seq) if isinstance(raw_seq, str) else list(raw_seq))]
             ev_cnt = int(getattr(row, "event_count", len(seq)))
             dur = float(getattr(row, "duration_sec", 0.0))
+            parsed_rows.append((row, seq, ev_cnt, dur))
+            if self.is_fitted and seq:
+                nll, unseen_ratio = self._sequence_nll(seq)
+                raw_nlls.append(nll)
+                unseen_ratios.append(unseen_ratio)
+            else:
+                raw_nlls.append(0.0)
+                unseen_ratios.append(0.0)
 
+        # Detect independent Drain3 cluster-ID namespace mismatch across a batch (>=10 non-empty sessions
+        # where >=50% median transitions are unseen because template IDs were numbered by a different miner).
+        non_empty_unseen = [u for (_, s, _, _), u in zip(parsed_rows, unseen_ratios) if s]
+        namespace_mismatch = len(non_empty_unseen) >= 10 and float(np.median(non_empty_unseen)) >= 0.50
+        batch_nll_med = self.nll_median
+        batch_nll_mad = self.nll_mad
+        if namespace_mismatch:
+            non_empty_nlls = np.array([n for (_, s, _, _), n in zip(parsed_rows, raw_nlls) if s], dtype=float)
+            batch_nll_med = float(np.median(non_empty_nlls))
+            batch_nll_mad = max(float(np.median(np.abs(non_empty_nlls - batch_nll_med))), 0.20)
+
+        rows: list[dict[str, Any]] = []
+        for (row, seq, ev_cnt, dur), nll, unseen_ratio in zip(parsed_rows, raw_nlls, unseen_ratios):
             if not self.is_fitted or not seq:
                 rows.append(
                     {
@@ -262,16 +285,18 @@ class Order1MarkovSequenceScorer:
                 )
                 continue
 
-            nll, unseen_ratio = self._sequence_nll([str(t) for t in seq])
-            nll_z = max(0.0, (nll - self.nll_median) / max(1.4826 * self.nll_mad, 0.15))
+            if namespace_mismatch:
+                nll_z = max(0.0, (nll - batch_nll_med) / max(1.4826 * batch_nll_mad, 0.25))
+                unseen_boost = 0.0
+            else:
+                nll_z = max(0.0, (nll - self.nll_median) / max(1.4826 * self.nll_mad, 0.15))
+                unseen_boost = unseen_ratio * 8.0 if ev_cnt >= 5 else unseen_ratio * 3.0
 
             dur_z = 0.0
             if self.duration_median is not None and self.duration_mad is not None and ev_cnt >= 5:
                 # Upward lifecycle delay (e.g., slow/hanging VM spawn/teardown in OpenStack)
                 dur_z = max(0.0, (dur - self.duration_median) / max(1.4826 * self.duration_mad, 1.0))
 
-            # Unseen transitions strongly penalize novel failure paths even if duration is short
-            unseen_boost = unseen_ratio * 8.0 if ev_cnt >= 5 else unseen_ratio * 3.0
             combined = max(nll_z + unseen_boost, dur_z)
             rows.append(
                 {
@@ -710,15 +735,28 @@ class AnomalyAgent:
         return True
 
     def score_entity_sessions(self, sessions_df: pd.DataFrame) -> pd.DataFrame:
-        """Return per-entity Markov + lifecycle anomaly predictions (for OpenStack VM evaluation)."""
+        """Return per-entity Markov + lifecycle anomaly predictions (for OpenStack/HDFS/Hadoop evaluation)."""
         scored = self.markov_scorer.score_sessions(sessions_df)
         if scored.empty:
             return scored
         thr = max(self.entity_threshold, 1e-3)
-        scored["anomaly_score"] = [
-            _sigmoid_calibrate(float(r), self.ch3_median, thr)
-            for r in scored["sequence_raw_score"].to_numpy()
-        ]
+        raw_vals = scored["sequence_raw_score"].to_numpy(dtype=float)
+        # Preserve monotonic rank ordering even above threshold so AUROC never collapses on tail ties
+        denom = max(thr - self.ch3_median, 1e-3)
+        cal_probs: list[float] = []
+        for r in raw_vals:
+            if r <= 0.0 or math.isnan(float(r)):
+                cal_probs.append(0.0)
+                continue
+            norm = (float(r) - self.ch3_median) / denom
+            logit = max(-20.0, min(20.0, 2.2 * (norm - 0.92)))
+            p = 1.0 / (1.0 + math.exp(-logit))
+            if r > thr:
+                # Smoothly compress extreme scores into (p, 0.999999) monotonically
+                tail = 0.999999 - 0.05 * math.exp(-max(0.0, float(r) - thr) / max(thr, 1.0))
+                p = max(p, min(0.999999, tail))
+            cal_probs.append(round(min(0.999999, max(0.0, p)), 6))
+        scored["anomaly_score"] = cal_probs
         scored["is_anomalous"] = scored["sequence_raw_score"] >= thr
         return scored
 

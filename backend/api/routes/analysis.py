@@ -8,7 +8,12 @@ import pandas as pd
 from fastapi import APIRouter, Query, Request
 
 from backend.api.context import APIError, AppContext
-from backend.schemas import IncidentSnapshot, TimeSeriesPoint, TimeSeriesResponse
+from backend.schemas import (
+    IncidentSnapshot,
+    RiskTimelineResponse,
+    TimeSeriesPoint,
+    TimeSeriesResponse,
+)
 
 router = APIRouter()
 
@@ -150,3 +155,15 @@ def get_case_timeseries(
         available_metrics=available_metrics,
         points=points,
     )
+
+
+@router.get("/cases/{case_id}/risk-timeline", response_model=RiskTimelineResponse)
+def get_case_risk_timeline(
+    case_id: str,
+    request: Request,
+    service: str | None = Query(default=None, description="Optional service filter"),
+    limit: int = Query(default=500, ge=1, le=5000),
+) -> RiskTimelineResponse:
+    ctx = _ctx(request)
+    resolved_id = ctx.require_case(case_id).case_id
+    return ctx.orchestrator.compute_risk_timeline(case_id=resolved_id, service=service, limit=limit)

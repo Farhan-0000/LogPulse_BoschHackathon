@@ -19,11 +19,13 @@ interface ShapBarChartProps {
 export function ShapBarChart({ prediction }: ShapBarChartProps) {
   const theme = useTheme();
   const drivers = prediction?.shap_drivers ?? [];
+  const groups = (prediction?.shap_groups ?? []).slice(0, 4);
 
   const chartData = drivers.map((d) => ({
     name: d.display_name,
     impact: Number(d.shap_impact.toFixed(3)),
     value: d.value,
+    group: d.group,
   }));
 
   return (
@@ -39,6 +41,22 @@ export function ShapBarChart({ prediction }: ShapBarChartProps) {
           <Chip size="small" variant="outlined" label={prediction.model_variant} />
         )}
       </Stack>
+
+      {groups.length > 0 && (
+        <Stack direction="row" spacing={0.75} flexWrap="wrap" useFlexGap sx={{ mb: 1.5 }}>
+          {groups.map((g) => (
+            <Chip
+              key={g.group}
+              size="small"
+              variant="outlined"
+              color={g.total_shap_impact >= 0 ? "error" : "success"}
+              label={`${g.group}: ${g.total_shap_impact >= 0 ? "+" : ""}${g.total_shap_impact.toFixed(2)}`}
+              title={`Features: ${g.top_features.join(", ")}`}
+              sx={{ height: 22, fontSize: 11 }}
+            />
+          ))}
+        </Stack>
+      )}
 
       {chartData.length === 0 ? (
         <Box

@@ -194,8 +194,26 @@ def test_predictor_lightgbm_treeshap_holt_ttf_and_checksum_fallback(tmp_path: Pa
     )
     assert pred_sc2.risk_level in {"Medium", "High"}
     assert len(pred_sc2.shap_drivers) == 5
+    assert len(pred_sc2.shap_groups) >= 1
+    assert pred_sc2.ttf_status == "trending"
     assert pred_sc2.ttf_minutes is not None and pred_sc2.ttf_minutes > 0.0
+    assert pred_sc2.ttf_low_minutes is not None and pred_sc2.ttf_high_minutes is not None
+    assert pred_sc2.ttf_low_minutes <= pred_sc2.ttf_minutes <= pred_sc2.ttf_high_minutes
     assert pred_sc2.ttf_metric in {"mem_mean_pct", "cpu_mean_pct", "p95_latency_ms"}
+
+    # Already-breached fault / heartbeat silence returns "no trend" (not ~0.0 min)
+    corr_sc2_crash = corr_agent.correlate(sc2.windows_df, f_sc2, 26, sc2.edges_df.to_dict(orient="records"))
+    pred_sc2_crash = pred_agent.predict_incident(
+        case_id=sc2.summary.case_id,
+        windows_df=sc2.windows_df,
+        findings=f_sc2,
+        correlation=corr_sc2_crash,
+        current_window_index=26,
+        correlation_agent=corr_agent,
+        service_edges=sc2.edges_df.to_dict(orient="records"),
+    )
+    assert pred_sc2_crash.ttf_status == "no trend"
+    assert pred_sc2_crash.ttf_minutes is None
 
     # Damped Holt returns None on Low risk
     ttf_low, metric_low = estimate_damped_holt_ttf(sc5.windows_df[sc5.windows_df["service"] == "telemetry-ingest"], "Low")
@@ -229,12 +247,123 @@ def test_cross_platform_file_lock(tmp_path: Path) -> None:
 
 
 def test_zero_label_leakage_in_agents_modules() -> None:
-    agents_dir = Path(__file__).resolve().parent.parent / "backend" / "agents"
+    root = Path(__file__).resolve().parent.parent / "backend"
     forbidden = ("groundtruth.json", "anomaly_labels.txt", "anomaly_label.csv", "abnormal_label.txt")
-    for py_file in sorted(agents_dir.glob("*.py")):
-        text = py_file.read_text(encoding="utf-8").lower()
-        for token in forbidden:
-            assert token not in text, f"Label leakage token `{token}` found in {py_file.name}"
+    for sub_dir in (root / "agents", root / "api"):
+        for py_file in sorted(sub_dir.rglob("*.py")):
+            text = py_file.read_text(encoding="utf-8").lower()
+            for token in forbidden:
+                assert token not in text, f"Label leakage token `{token}` found in {py_file.name}"
+    ingest_feat = (root / "ingest" / "features.py").read_text(encoding="utf-8").split('"""')[2:]
+    body = "".join(ingest_feat[i] for i in range(0, len(ingest_feat), 2)).lower()
+    for token in ("groundtruth.json", "anomaly_labels.txt", "anomaly_label.csv", "abnormal_label.txt"):
+        assert token not in body
+
+
+def test_openstack_cross_miner_markov_no_auroc_collapse() -> None:
+    from sklearn.metrics import roc_auc_score
+
+    normal_seq = json.dumps(["T0001", "T0002", "T0003", "T0004", "T0005", "T0006"])
+    train_sessions = pd.DataFrame(
+        [
+            {
+                "entity_id": f"vm-norm-{i}",
+                "window_index": i % 10,
+                "service": "nova-compute",
+                "template_sequence": normal_seq,
+                "duration_sec": 43.2 + (i % 3) * 0.4,
+                "event_count": 6,
+                "sample_log_ids": "[]",
+            }
+            for i in range(40)
+        ]
+    )
+    agent = AnomalyAgent(alpha=0.01, n_estimators=20)
+    agent.markov_scorer.fit(train_sessions)
+
+    # Simulate independent Drain3 miner numbering (T0091..T0096) on 20 test VMs (18 normal, 2 slow anomalous)
+    re_seq = json.dumps(["T0091", "T0092", "T0093", "T0094", "T0095", "T0096"])
+    test_sessions = pd.DataFrame(
+        [
+            {
+                "entity_id": f"vm-test-{i}",
+                "window_index": i % 5,
+                "service": "nova-compute",
+                "template_sequence": re_seq,
+                "duration_sec": 62.5 if i >= 18 else 43.3 + (i % 3) * 0.4,
+                "event_count": 6,
+                "sample_log_ids": "[]",
+            }
+            for i in range(20)
+        ]
+    )
+    scored = agent.score_entity_sessions(test_sessions)
+    y_true = np.array([1 if i >= 18 else 0 for i in range(20)])
+    y_pred = scored["is_anomalous"].astype(int).to_numpy()
+    y_prob = scored["anomaly_score"].astype(float).to_numpy()
+    fpr = float(((y_true == 0) & (y_pred == 1)).sum()) / float((y_true == 0).sum())
+    auroc = float(roc_auc_score(y_true, y_prob))
+    assert auroc > 0.90
+    assert fpr < 0.10
+
+
+def test_strict_prefault_labels_calibration_and_state_machine() -> None:
+    from backend.agents.predictor import apply_alert_state_machine
+    from backend.ml.splits import _compute_strict_prefault_horizons
+
+    ts = np.arange(0, 30 * 60, 60, dtype=np.int64)
+    active = np.array([1 if w >= 20 else 0 for w in range(30)], dtype=int)
+    horizons = _compute_strict_prefault_horizons(ts, active, (5, 15, 30))
+    # Inside active fault (w >= 20) MUST be 0 for all strict pre-fault horizons
+    assert horizons[5][20:].sum() == 0
+    assert horizons[15][20:].sum() == 0
+    assert horizons[30][20:].sum() == 0
+    # Exactly H minutes before fault start (w=20)
+    assert horizons[5][15:20].sum() == 5 and horizons[5][14] == 0
+    assert horizons[15][5:20].sum() == 15 and horizons[15][4] == 0
+
+    # k-of-n (2 of 3) rejects isolated 1-window spike, triggers on 2-of-3, respects benign mask
+    probs = np.array([0.10, 0.55, 0.10, 0.10, 0.52, 0.54, 0.45, 0.15, 0.80])
+    benign = np.array([False] * 8 + [True])
+    alerts = apply_alert_state_machine(probs, enter_threshold=0.50, exit_threshold=0.38, k=2, n=3, cooldown_windows=2, benign_mask=benign)
+    assert alerts[1] == 0  # isolated single-window blip suppressed
+    assert alerts[5] == 1 and alerts[6] == 1  # 2-of-3 + hysteresis holds
+    assert alerts[8] == 0  # benign burst forced off
+
+
+def test_eval_unified_no_logpulse_auroc_collapse_or_high_fpr() -> None:
+    cfg = get_settings()
+    eval_path = cfg.processed_dir / "eval_unified.json"
+    if not eval_path.exists():
+        pytest.skip("Run `python -m backend.ml.evaluate` first")
+
+    rep = json.loads(eval_path.read_text(encoding="utf-8"))
+    real_bench = rep.get("ablation_summary", {}).get("real_held_out_benchmarks", {})
+    logpulse_keys = (
+        "logpulse_anomaly_window",
+        "logpulse_predictor_lgbm_h15m",
+        "logpulse_predictor_lgbm_window_h15m",
+        "logpulse_ch3_markov_entity",
+    )
+    for ds_name, entry in real_bench.items():
+        if not isinstance(entry, dict) or entry.get("status") == "missing_artifacts":
+            continue
+        for k in logpulse_keys:
+            m = entry.get(k)
+            if not isinstance(m, dict):
+                continue
+            if "auroc" in m and m["auroc"] is not None:
+                assert m["auroc"] > 0.5, f"{ds_name}.{k} AUROC={m['auroc']} <= 0.5"
+            if "fpr" in m and m["fpr"] is not None:
+                assert m["fpr"] < 0.50, f"{ds_name}.{k} FPR={m['fpr']} >= 0.50"
+
+    methods = rep.get("ablation_summary", {}).get("scenario_controlled_ablation", {}).get("methods", [])
+    for m in methods:
+        if "LogPulse" in str(m.get("method", "")):
+            if m.get("auroc") is not None:
+                assert m["auroc"] > 0.5
+            assert m["fpr"] < 0.50
+            assert m["benign_spike_fpr"] == 0.0
 
 
 def test_ml_smoke_pipeline_end_to_end(tmp_path: Path) -> None:
