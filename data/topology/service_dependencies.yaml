@@ -100,3 +100,152 @@ services:
       - nova-compute
       - telemetry-ingest
       - neutron-network
+
+  # Hadoop MapReduce (LogHub)
+  mr-appmaster:
+    environment: prod-batch-hadoop
+    version: v2.7.1-yarn
+    tier: 1
+    max_latency_sla_ms: 500
+    upstream:
+      - hdfs-namenode
+      - hdfs-datanode
+    downstream:
+      - mr-task-worker
+
+  mr-task-worker:
+    environment: prod-batch-hadoop
+    version: v2.7.1-yarn
+    tier: 2
+    max_latency_sla_ms: 1000
+    upstream:
+      - mr-appmaster
+      - hdfs-datanode
+    downstream: []
+
+  # HDFS Distributed Storage (LogHub HDFS_v1)
+  hdfs-namenode:
+    environment: prod-storage-hdfs
+    version: v2.7.1-hdfs
+    tier: 0
+    max_latency_sla_ms: 100
+    upstream: []
+    downstream:
+      - hdfs-datanode
+      - mr-appmaster
+
+  hdfs-datanode:
+    environment: prod-storage-hdfs
+    version: v2.7.1-hdfs
+    tier: 1
+    max_latency_sla_ms: 250
+    upstream:
+      - hdfs-namenode
+    downstream:
+      - mr-task-worker
+      - telemetry-ingest
+
+  hdfs-core:
+    environment: prod-storage-hdfs
+    version: v2.7.1-hdfs
+    tier: 2
+    max_latency_sla_ms: 250
+    upstream:
+      - hdfs-namenode
+    downstream: []
+
+  # BlueGene/L Supercomputer Subsystems (LogHub BGL)
+  bgl-ras-kernel:
+    environment: hpc-bgl-cluster
+    version: bgl-ras-v1.0
+    tier: 0
+    max_latency_sla_ms: 100
+    upstream: []
+    downstream:
+      - bgl-ras-app
+      - bgl-ras-mmcs
+
+  bgl-ras-app:
+    environment: hpc-bgl-cluster
+    version: bgl-ras-v1.0
+    tier: 2
+    max_latency_sla_ms: 500
+    upstream:
+      - bgl-ras-kernel
+      - bgl-ras-linkcard
+    downstream: []
+
+  bgl-ras-linkcard:
+    environment: hpc-bgl-cluster
+    version: bgl-ras-v1.0
+    tier: 1
+    max_latency_sla_ms: 150
+    upstream:
+      - bgl-null-hardware
+    downstream:
+      - bgl-ras-kernel
+      - bgl-ras-app
+
+  bgl-ras-mmcs:
+    environment: hpc-bgl-cluster
+    version: bgl-ras-v1.0
+    tier: 1
+    max_latency_sla_ms: 200
+    upstream:
+      - bgl-ras-kernel
+    downstream: []
+
+  bgl-ras-bglmaster:
+    environment: hpc-bgl-cluster
+    version: bgl-ras-v1.0
+    tier: 1
+    max_latency_sla_ms: 200
+    upstream: []
+    downstream:
+      - bgl-ras-mmcs
+
+  bgl-null-hardware:
+    environment: hpc-bgl-cluster
+    version: bgl-hw-v1.0
+    tier: 0
+    max_latency_sla_ms: 100
+    upstream: []
+    downstream:
+      - bgl-ras-kernel
+      - bgl-ras-linkcard
+
+  bgl-null-discovery:
+    environment: hpc-bgl-cluster
+    version: bgl-hw-v1.0
+    tier: 2
+    max_latency_sla_ms: 250
+    upstream:
+      - bgl-null-hardware
+    downstream: []
+
+  bgl-null-cmcs:
+    environment: hpc-bgl-cluster
+    version: bgl-hw-v1.0
+    tier: 2
+    max_latency_sla_ms: 250
+    upstream:
+      - bgl-null-hardware
+    downstream: []
+
+  bgl-null-monitor:
+    environment: hpc-bgl-cluster
+    version: bgl-hw-v1.0
+    tier: 2
+    max_latency_sla_ms: 250
+    upstream:
+      - bgl-ras-kernel
+    downstream: []
+
+  bgl-null-serv_net:
+    environment: hpc-bgl-cluster
+    version: bgl-hw-v1.0
+    tier: 1
+    max_latency_sla_ms: 150
+    upstream: []
+    downstream:
+      - bgl-ras-mmcs

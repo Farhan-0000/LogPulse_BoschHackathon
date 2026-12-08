@@ -20,7 +20,9 @@ from backend.schemas import AdvisorQueryRequest, RemediationAction
 def test_hybrid_runbook_index_rrf_matching() -> None:
     cfg = get_settings()
     index = HybridRunbookIndex(cfg.runbooks_v2_path)
-    assert len(index.runbooks) == 10
+    assert len(index.runbooks) == 12
+    rb_ids = {r["runbook_id"] for r in index.runbooks}
+    assert {"RB-HADOOP-MR-11", "RB-BGL-HW-12"}.issubset(rb_ids)
 
     db_hits = index.search("postgres-state-db SQLSTATE connection pool exhausted deadlock", top_k=2)
     assert db_hits[0][0]["runbook_id"] == "RB-DB-POOL-01"

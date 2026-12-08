@@ -36,13 +36,16 @@ SCENARIO_ORDER = [
 ]
 
 REAL_ORDER = [
-    "aiops_case1",
-    "aiops_case2",
+    "aiops_complex_case1",
+    "aiops_complex_case2",
+    "aiops_single_case1",
+    "aiops_single_case2",
     "openstack_abnormal",
     "openstack_normal1",
     "openstack_normal2",
-    "hdfs_2k",
-    "bgl_2k",
+    "hdfs_v1",
+    "hadoop_jobs",
+    "bgl_full",
 ]
 
 CASE_ID_ALIASES: dict[str, str] = {
@@ -51,8 +54,13 @@ CASE_ID_ALIASES: dict[str, str] = {
     "hdfs_error_storm": "scenario_hdfs_io_storm",
     "gateway_latency_spike": "scenario_gateway_cache_latency",
     "benign_batch_burst": "scenario_benign_batch_burst",
-    "aiopsarena_case1": "aiops_case1",
-    "aiopsarena_case2": "aiops_case2",
+    "aiopsarena_case1": "aiops_single_case1",
+    "aiopsarena_case2": "aiops_single_case2",
+    "aiops_case1": "aiops_single_case1",
+    "aiops_case2": "aiops_single_case2",
+    "hdfs_2k": "hdfs_v1",
+    "bgl_2k": "bgl_full",
+    "hadoop": "hadoop_jobs",
 }
 
 

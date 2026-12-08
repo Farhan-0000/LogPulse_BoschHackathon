@@ -178,3 +178,48 @@ runbooks:
     expected_impact: "Prevents unnecessary restarts or alert fatigue during normal high-throughput batch workloads."
     estimated_recovery_min: 1
     base_confidence: 0.94
+
+  - runbook_id: RB-HADOOP-MR-11
+    title: Hadoop MapReduce Container Failure, Disk-Full Cleanup & Task Reschedule
+    keywords:
+      - hadoop
+      - mr-appmaster
+      - mr-task-worker
+      - mapreduce
+      - yarn
+      - nodemanager
+      - disk full
+      - no space left on device
+      - container killed
+      - exit code 137
+      - network disconnection
+      - machine down
+      - IOException
+      - shuffle failed
+    action_type: cordon_and_drain
+    command_hint: "yarn rmadmin -refreshNodes && yarn node -decommission <failing-nm> && clean-local-dirs /tmp/hadoop-yarn && reschedule-mr-tasks"
+    expected_impact: "Isolates disk-full or unreachable NodeManagers, reclaims spilled shuffle scratch space, and reschedules failed MapReduce task attempts onto healthy workers."
+    estimated_recovery_min: 5
+    base_confidence: 0.85
+
+  - runbook_id: RB-BGL-HW-12
+    title: BGL Supercomputer RAS Kernel / Hardware Parity & TLB Interrupt Node Cordon
+    keywords:
+      - bgl
+      - bgl-ras-kernel
+      - bgl-ras-app
+      - bgl-ras-linkcard
+      - bgl-ras-mmcs
+      - bgl-null-hardware
+      - data TLB error
+      - instruction cache parity
+      - machine check
+      - RAS
+      - hardware fault
+      - kernel interrupt
+      - DDR error
+    action_type: cordon_and_drain
+    command_hint: "bgl-mmcs cordon-node <node_id> && run-ras-hw-diagnostics --ecc-check --drain-partition"
+    expected_impact: "Quarantines compute nodes exhibiting uncorrectable TLB/parity interrupts before cascading partition aborts occur, and triggers offline ECC hardware diagnostics."
+    estimated_recovery_min: 8
+    base_confidence: 0.86

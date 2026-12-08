@@ -16,9 +16,12 @@ Stateless across requests: case datasets are cached read-only by `case_id`, and 
 
 from __future__ import annotations
 
+import json
 import logging
+import math
 import threading
 import time
+from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, TypedDict
@@ -61,6 +64,113 @@ class CaseCacheEntry:
     edges: list[dict[str, Any]]
     sessions_df: pd.DataFrame | None
     all_findings: list[AnomalyFinding]
+    findings_df: pd.DataFrame | None = None
+
+    def findings_in_range(self, start_w: int, end_w: int) -> list[AnomalyFinding]:
+        """Return `AnomalyFinding` objects for `[start_w, end_w]`, materializing lazily for massive cases."""
+        if self.findings_df is None:
+            return [f for f in self.all_findings if start_w <= f.window_index <= end_w]
+
+        sub_f = self.findings_df[
+            (self.findings_df["window_index"] >= start_w) & (self.findings_df["window_index"] <= end_w)
+        ]
+        if sub_f.empty:
+            return []
+        sub_w = self.windows_df[
+            (self.windows_df["window_index"] >= start_w) & (self.windows_df["window_index"] <= end_w)
+        ]
+        merged = sub_f.merge(
+            sub_w[
+                [
+                    "window_index",
+                    "service",
+                    "error_rate",
+                    "error_count",
+                    "p95_latency_ms",
+                    "cpu_mean_pct",
+                    "mem_mean_pct",
+                    "log_volume",
+                    "heartbeat_missing",
+                    "consecutive_silent_mins",
+                    "sample_log_ids",
+                ]
+            ],
+            on=["window_index", "service"],
+            how="left",
+        )
+        out: list[AnomalyFinding] = []
+        for r in merged.itertuples(index=False):
+            score = float(r.anomaly_score)
+            is_anom = bool(r.is_anomalous)
+            early_w = bool(r.early_warning)
+            err_rate = float(r.error_rate) if pd.notna(r.error_rate) else 0.0
+            err_cnt = int(r.error_count) if pd.notna(r.error_count) else 0
+            hb_miss = bool(r.heartbeat_missing) if pd.notna(r.heartbeat_missing) else False
+            sil_mins = int(r.consecutive_silent_mins) if pd.notna(r.consecutive_silent_mins) else 0
+            c1 = float(r.ch1_metric_score)
+            c2 = float(r.ch2_iforest_score)
+            c3 = float(r.ch3_sequence_score)
+            if not is_anom and not early_w:
+                cat = "NORMAL"
+                summ = f"{r.service} nominal (score={score:.2f})"
+            elif hb_miss and sil_mins >= 1:
+                cat = "HEARTBEAT_SILENCE"
+                summ = f"Anomaly (HEARTBEAT_SILENCE) on {r.service}: silent={sil_mins}m"
+            elif err_rate >= 0.05 or err_cnt >= 3:
+                cat = "ERROR_SPIKE"
+                summ = f"{'Anomaly' if is_anom else 'Early warning'} (ERROR_SPIKE) on {r.service}: error_rate={err_rate:.2%}"
+            elif c3 >= max(c1, c2) and c3 >= 0.45:
+                cat = "SEQUENCE_ANOMALY"
+                summ = f"{'Anomaly' if is_anom else 'Early warning'} (SEQUENCE_ANOMALY) on {r.service}: ch3={c3:.2f}"
+            else:
+                cat = "METRIC_DRIFT"
+                summ = f"{'Anomaly' if is_anom else 'Early warning'} (METRIC_DRIFT) on {r.service}: ch1={c1:.2f}, ch2={c2:.2f}"
+
+            raw_sids = getattr(r, "sample_log_ids", "[]")
+            if isinstance(raw_sids, str):
+                try:
+                    ev_ids = json.loads(raw_sids)
+                except json.JSONDecodeError:
+                    ev_ids = []
+            elif isinstance(raw_sids, list):
+                ev_ids = [str(x) for x in raw_sids]
+            else:
+                ev_ids = []
+
+            def _opt_num(val: Any) -> float | None:
+                if val is None or pd.isna(val):
+                    return None
+                fv = float(val)
+                return None if math.isnan(fv) else fv
+
+            out.append(
+                AnomalyFinding(
+                    window_index=int(r.window_index),
+                    service=str(r.service),
+                    anomaly_score=score,
+                    channel_scores={
+                        "ch1_metric_silence": c1,
+                        "ch2_iforest": c2,
+                        "ch3_markov_sequence": c3,
+                    },
+                    baseline_triggered=False,
+                    is_anomalous=is_anom,
+                    category=cat,  # type: ignore[arg-type]
+                    early_warning=early_w,
+                    summary=summ,
+                    evidence_log_ids=ev_ids,
+                    metric_evidence={
+                        "error_rate": err_rate,
+                        "p95_latency_ms": _opt_num(r.p95_latency_ms),
+                        "cpu_mean_pct": _opt_num(r.cpu_mean_pct),
+                        "mem_mean_pct": _opt_num(r.mem_mean_pct),
+                        "log_volume": float(r.log_volume) if pd.notna(r.log_volume) else 0.0,
+                        "consecutive_silent_mins": float(sil_mins),
+                    },
+                )
+            )
+        out.sort(key=lambda f: (f.window_index, f.service))
+        return out
 
 
 class PipelineState(TypedDict, total=False):
@@ -117,7 +227,8 @@ class LogPulseOrchestrator:
         )
 
         self._cache_lock = threading.Lock()
-        self._case_cache: dict[str, CaseCacheEntry] = {}
+        self._case_cache: OrderedDict[str, CaseCacheEntry] = OrderedDict()
+        self._max_heavy_cached: int = 4
         self._compiled_graph: Any = self._build_langgraph()
 
     def _load_anomaly_models(self) -> dict[str, AnomalyAgent]:
@@ -125,6 +236,9 @@ class LogPulseOrchestrator:
         for key, fname in [
             ("aiops", "anomaly_aiops.joblib"),
             ("openstack", "anomaly_openstack.joblib"),
+            ("bgl", "anomaly_bgl.joblib"),
+            ("hdfs", "anomaly_hdfs.joblib"),
+            ("hadoop", "anomaly_hadoop.joblib"),
             ("scenarios", "anomaly_scenarios.joblib"),
         ]:
             path = self.models_dir / fname
@@ -140,6 +254,12 @@ class LogPulseOrchestrator:
             return self._anomaly_models["aiops"]
         if case_id.startswith("openstack_") and "openstack" in self._anomaly_models:
             return self._anomaly_models["openstack"]
+        if case_id.startswith("bgl_") and "bgl" in self._anomaly_models:
+            return self._anomaly_models["bgl"]
+        if case_id.startswith("hdfs_") and "hdfs" in self._anomaly_models:
+            return self._anomaly_models["hdfs"]
+        if case_id.startswith("hadoop_") and "hadoop" in self._anomaly_models:
+            return self._anomaly_models["hadoop"]
         if case_id.startswith("scenario_") and "scenarios" in self._anomaly_models:
             return self._anomaly_models["scenarios"]
         return AnomalyAgent(alpha=self.settings.anomaly_alpha, n_estimators=40)
@@ -165,6 +285,7 @@ class LogPulseOrchestrator:
         with self._cache_lock:
             cached = self._case_cache.get(case_id)
             if cached is not None:
+                self._case_cache.move_to_end(case_id)
                 return cached
 
         summary = self.store.get_case(case_id)
@@ -175,7 +296,12 @@ class LogPulseOrchestrator:
         if p_dir is not None:
             windows_df = pd.read_parquet(p_dir / "telemetry_windows.parquet")
             sess_path = p_dir / "entity_sessions.parquet"
-            sessions_df = pd.read_parquet(sess_path) if sess_path.exists() else None
+            # Skip retaining multi-hundred-MB raw entity sessions (e.g. 575k HDFS blocks) in RAM
+            sessions_df = (
+                pd.read_parquet(sess_path)
+                if (sess_path.exists() and sess_path.stat().st_size <= 2_000_000)
+                else None
+            )
         else:
             win_objs = self.store.get_telemetry_windows(case_id)
             windows_df = pd.DataFrame([w.model_dump() for w in win_objs])
@@ -183,7 +309,13 @@ class LogPulseOrchestrator:
 
         edges = self.store.get_service_edges(case_id)
         anom_agent = self._select_anomaly_agent(case_id)
-        all_findings = anom_agent.score_windows(windows_df, sessions_df=sessions_df)
+        if len(windows_df) > 25_000:
+            # Keep compact vectorized DataFrame for 274k-row BGL to stay well inside 512 MB RAM
+            findings_df = anom_agent.score_windows_frame(windows_df, sessions_df=sessions_df)
+            all_findings: list[AnomalyFinding] = []
+        else:
+            findings_df = None
+            all_findings = anom_agent.score_windows(windows_df, sessions_df=sessions_df)
 
         entry = CaseCacheEntry(
             summary=summary,
@@ -191,9 +323,16 @@ class LogPulseOrchestrator:
             edges=edges,
             sessions_df=sessions_df,
             all_findings=all_findings,
+            findings_df=findings_df,
         )
         with self._cache_lock:
             self._case_cache[case_id] = entry
+            self._case_cache.move_to_end(case_id)
+            # Evict oldest non-scenario heavy real cases if cache exceeds edge budget
+            heavy_keys = [k for k in self._case_cache if not k.startswith("scenario_")]
+            while len(heavy_keys) > self._max_heavy_cached:
+                evict_k = heavy_keys.pop(0)
+                self._case_cache.pop(evict_k, None)
         return entry
 
     # ------------------------------------------------------------------
@@ -239,11 +378,9 @@ class LogPulseOrchestrator:
         t0 = time.perf_counter()
         entry = state["case_entry"]
         w_idx = state["window_index"]
-        current_anomalies = [f for f in entry.all_findings if f.window_index == w_idx]
-        recent_confirmed = any(
-            f.is_anomalous and (w_idx - 3 <= f.window_index <= w_idx)
-            for f in entry.all_findings
-        )
+        recent_slice = entry.findings_in_range(max(0, w_idx - 3), w_idx)
+        current_anomalies = [f for f in recent_slice if f.window_index == w_idx]
+        recent_confirmed = any(f.is_anomalous for f in recent_slice)
         # Elevate to full RCA/Predictor path if current window is anomalous/early-warning
         # OR a confirmed anomaly occurred in the immediately preceding 3-minute incident window.
         elevated = any(f.is_anomalous or f.early_warning for f in current_anomalies) or recent_confirmed
@@ -373,9 +510,19 @@ class LogPulseOrchestrator:
         t0 = time.perf_counter()
         entry = state["case_entry"]
         w_idx = state["window_index"]
+        if entry.findings_df is not None:
+            start_w = max(0, w_idx - 30)
+            win_slice = entry.windows_df[
+                (entry.windows_df["window_index"] >= start_w) & (entry.windows_df["window_index"] <= w_idx)
+            ]
+            find_slice = entry.findings_in_range(start_w, w_idx)
+        else:
+            win_slice = entry.windows_df
+            find_slice = entry.all_findings
+
         correlation = self.correlation_agent.correlate(
-            windows_df=entry.windows_df,
-            findings=entry.all_findings,
+            windows_df=win_slice,
+            findings=find_slice,
             current_window_index=w_idx,
             service_edges=entry.edges,
             recent_logs=state.get("recent_logs", []),
@@ -397,10 +544,20 @@ class LogPulseOrchestrator:
         t0 = time.perf_counter()
         entry = state["case_entry"]
         w_idx = state["window_index"]
+        if entry.findings_df is not None:
+            start_w = max(0, w_idx - 30)
+            win_slice = entry.windows_df[
+                (entry.windows_df["window_index"] >= start_w) & (entry.windows_df["window_index"] <= w_idx)
+            ]
+            find_slice = entry.findings_in_range(start_w, w_idx)
+        else:
+            win_slice = entry.windows_df
+            find_slice = entry.all_findings
+
         prediction = self.predictor_agent.predict_incident(
             case_id=state["case_id"],
-            windows_df=entry.windows_df,
-            findings=entry.all_findings,
+            windows_df=win_slice,
+            findings=find_slice,
             correlation=state["correlation"],
             current_window_index=w_idx,
             correlation_agent=self.correlation_agent,

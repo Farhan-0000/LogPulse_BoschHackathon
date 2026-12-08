@@ -40,7 +40,7 @@ def test_spa_root_and_api_health(e2e_client: TestClient) -> None:
     assert body["status"] == "ok"
     assert body["orchestrator"] == "langgraph"
     assert body["sha256_verified"] is True
-    assert body["cases_loaded"] >= 12
+    assert body["cases_loaded"] == 15
 
 
 def test_all_five_validation_scenarios_walkthrough(e2e_client: TestClient) -> None:
@@ -75,12 +75,32 @@ def test_all_five_validation_scenarios_walkthrough(e2e_client: TestClient) -> No
 def test_real_datasets_snapshots_and_aliases(e2e_client: TestClient) -> None:
     c1 = e2e_client.get("/api/cases/aiopsarena_case1/snapshot?window=543")
     assert c1.status_code == 200
-    assert c1.json()["case_id"] == "aiops_case1"
+    assert c1.json()["case_id"] == "aiops_single_case1"
     assert len(c1.json()["windows"]) == 9
 
     c2 = e2e_client.get("/api/cases/aiops_case2/snapshot?window=172")
     assert c2.status_code == 200
+    assert c2.json()["case_id"] == "aiops_single_case2"
     assert c2.json()["correlation"]["root_cause_service"] == "currencyservice"
+
+    cx1 = e2e_client.get("/api/cases/aiops_complex_case1/snapshot?window=1613")
+    assert cx1.status_code == 200
+    assert cx1.json()["case_id"] == "aiops_complex_case1"
+    assert cx1.json()["correlation"]["root_cause_service"] == "frontend"
+
+    bgl = e2e_client.get("/api/cases/bgl_full/snapshot?window=22523")
+    assert bgl.status_code == 200
+    assert bgl.json()["case_id"] == "bgl_full"
+    assert bgl.json()["prediction"]["risk_level"] in {"Medium", "High"}
+
+    hdfs = e2e_client.get("/api/cases/hdfs_v1/snapshot?window=2187")
+    assert hdfs.status_code == 200
+    assert hdfs.json()["case_id"] == "hdfs_v1"
+
+    had = e2e_client.get("/api/cases/hadoop_jobs/snapshot?window=2900")
+    assert had.status_code == 200
+    assert had.json()["case_id"] == "hadoop_jobs"
+    assert had.json()["prediction"]["risk_level"] in {"Medium", "High"}
 
     os_abn = e2e_client.get("/api/cases/openstack_abnormal/snapshot?window=88")
     assert os_abn.status_code == 200

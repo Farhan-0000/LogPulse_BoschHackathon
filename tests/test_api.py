@@ -42,7 +42,7 @@ def test_health_and_config_toggle(api_client: TestClient) -> None:
     assert body["status"] == "ok"
     assert body["orchestrator"] == "langgraph"
     assert body["sha256_verified"] is True
-    assert body["cases_loaded"] >= 12
+    assert body["cases_loaded"] == 15
     assert body["air_gap_mode"] is True
     assert body["ollama_reachable"] is False
 
@@ -59,14 +59,14 @@ def test_health_and_config_toggle(api_client: TestClient) -> None:
 
     t_res = api_client.get("/api/system/telemetry")
     assert t_res.status_code == 200
-    assert t_res.json()["cases_loaded"] >= 12
+    assert t_res.json()["cases_loaded"] == 15
 
 
 def test_cases_list_ordering_and_validation(api_client: TestClient) -> None:
     all_res = api_client.get("/api/cases?kind=all")
     assert all_res.status_code == 200
     cases = all_res.json()
-    assert len(cases) >= 12
+    assert len(cases) == 15
     # Scenarios come first in canonical order
     assert cases[0]["kind"] == "scenario"
     assert cases[0]["case_id"] == "scenario_db_pool_cascade"
@@ -78,7 +78,18 @@ def test_cases_list_ordering_and_validation(api_client: TestClient) -> None:
     real_res = api_client.get("/api/cases?kind=real")
     assert real_res.status_code == 200
     real_ids = [c["case_id"] for c in real_res.json()]
-    assert "aiops_case1" in real_ids and "aiops_case2" in real_ids and "openstack_abnormal" in real_ids
+    assert real_ids == [
+        "aiops_complex_case1",
+        "aiops_complex_case2",
+        "aiops_single_case1",
+        "aiops_single_case2",
+        "openstack_abnormal",
+        "openstack_normal1",
+        "openstack_normal2",
+        "hdfs_v1",
+        "hadoop_jobs",
+        "bgl_full",
+    ]
 
     bad_kind = api_client.get("/api/cases?kind=invalid")
     assert bad_kind.status_code == 400
@@ -103,13 +114,31 @@ def test_snapshot_scrubbing_scenario_and_real_datasets(api_client: TestClient) -
     assert len(inc_body["prediction"]["shap_drivers"]) == 5
     assert inc_body["remediations"][0]["safety_status"] == "CLAMPED_HUMAN_APPROVAL"
 
-    # Real AIOpsArena Case-2 pod-failure window
+    # Real AIOpsArena Single Case-2 (via legacy alias `aiops_case2`) + Complex Case-1
     real_c2 = api_client.get("/api/cases/aiops_case2/snapshot?window=172")
     assert real_c2.status_code == 200
-    assert real_c2.json()["case_id"] == "aiops_case2"
+    assert real_c2.json()["case_id"] == "aiops_single_case2"
     assert len(real_c2.json()["windows"]) == 9
 
-    # Real OpenStack abnormal window
+    real_cx1 = api_client.get("/api/cases/aiops_complex_case1/snapshot?window=1613")
+    assert real_cx1.status_code == 200
+    assert real_cx1.json()["case_id"] == "aiops_complex_case1"
+    assert len(real_cx1.json()["windows"]) == 9
+
+    # Real BGL, HDFS_v1, Hadoop, and OpenStack snapshots
+    real_bgl = api_client.get("/api/cases/bgl_full/snapshot?window=22523")
+    assert real_bgl.status_code == 200
+    assert real_bgl.json()["case_id"] == "bgl_full"
+    assert len(real_bgl.json()["windows"]) == 10
+
+    real_hdfs = api_client.get("/api/cases/hdfs_v1/snapshot?window=2187")
+    assert real_hdfs.status_code == 200
+    assert real_hdfs.json()["case_id"] == "hdfs_v1"
+
+    real_had = api_client.get("/api/cases/hadoop_jobs/snapshot?window=2900")
+    assert real_had.status_code == 200
+    assert real_had.json()["case_id"] == "hadoop_jobs"
+
     real_os = api_client.get("/api/cases/openstack_abnormal/snapshot?window=88")
     assert real_os.status_code == 200
     assert real_os.json()["case_id"] == "openstack_abnormal"
@@ -226,11 +255,22 @@ def test_advisor_query_and_evaluation_endpoint(api_client: TestClient) -> None:
     assert len(adv_body["cited_log_ids"]) > 0
     assert len(adv_body["matched_runbooks"]) > 0
 
-    # Evaluation report read-only
+    # Evaluation report read-only with all 8 real holdouts
     ev = api_client.get("/api/evaluation")
     assert ev.status_code == 200
     ev_body = ev.json()
-    assert "real_held_out_benchmarks" in ev_body["ablation_summary"]
+    real_bench = ev_body["ablation_summary"]["real_held_out_benchmarks"]
+    for key in (
+        "aiops_single_case1_test",
+        "aiops_single_case2_test",
+        "aiops_complex_case1_test",
+        "aiops_complex_case2_test",
+        "bgl_full_test",
+        "hdfs_v1_test",
+        "hadoop_jobs_test",
+        "openstack_abnormal",
+    ):
+        assert key in real_bench
     assert "scenario_controlled_ablation" in ev_body["ablation_summary"]
 
 

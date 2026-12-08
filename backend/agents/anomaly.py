@@ -107,6 +107,9 @@ class Order1MarkovSequenceScorer:
         self.bigram_counts: dict[str, Counter[str]] = defaultdict(Counter)
         self.unigram_totals: Counter[str] = Counter()
         self.vocab: set[str] = set()
+        self._log_probs: dict[tuple[str, str], float] = {}
+        self._unseen_log_prob: dict[str, float] = {}
+        self._default_unseen_log_prob: float = 0.0
         self.duration_median: float | None = None
         self.duration_mad: float | None = None
         self.length_median: float | None = None
@@ -114,6 +117,18 @@ class Order1MarkovSequenceScorer:
         self.nll_median: float = 0.0
         self.nll_mad: float = 0.5
         self.is_fitted: bool = False
+
+    def _build_log_prob_cache(self) -> None:
+        vocab_size = max(len(self.vocab), 1)
+        alpha = self.laplace_alpha
+        self._log_probs = {}
+        self._unseen_log_prob = {}
+        self._default_unseen_log_prob = -math.log(max(1.0 / vocab_size, 1e-12))
+        for a, total in self.unigram_totals.items():
+            denom = total + alpha * vocab_size
+            self._unseen_log_prob[a] = -math.log(max(alpha / denom, 1e-12))
+            for b, c_ab in self.bigram_counts[a].items():
+                self._log_probs[(a, b)] = -math.log(max((c_ab + alpha) / denom, 1e-12))
 
     def fit(self, sessions_df: pd.DataFrame) -> "Order1MarkovSequenceScorer":
         """Fit Markov bigram table and clean lifecycle duration statistics on baseline sessions."""
@@ -129,18 +144,30 @@ class Order1MarkovSequenceScorer:
         durations_full: list[float] = []
         lengths_full: list[float] = []
 
+        start_tok = self.START_TOKEN
+        end_tok = self.END_TOKEN
+        bigrams = self.bigram_counts
+        unigrams = self.unigram_totals
+        vocab = self.vocab
+        loads = json.loads
+
         for row in sessions_df.itertuples(index=False):
             raw_seq = getattr(row, "template_sequence", "[]")
-            seq = json.loads(raw_seq) if isinstance(raw_seq, str) else list(raw_seq)
+            seq = loads(raw_seq) if isinstance(raw_seq, str) else list(raw_seq)
             if not seq:
                 continue
-            parsed_seqs.append([str(t) for t in seq])
-            tokens = [self.START_TOKEN, *[str(t) for t in seq], self.END_TOKEN]
-            for a, b in zip(tokens[:-1], tokens[1:]):
-                self.bigram_counts[a][b] += 1
-                self.unigram_totals[a] += 1
-                self.vocab.add(b)
-            ev_cnt = int(getattr(row, "event_count", len(seq)))
+            s_seq = [str(t) for t in seq]
+            parsed_seqs.append(s_seq)
+            prev = start_tok
+            for tok in s_seq:
+                bigrams[prev][tok] += 1
+                unigrams[prev] += 1
+                vocab.add(tok)
+                prev = tok
+            bigrams[prev][end_tok] += 1
+            unigrams[prev] += 1
+
+            ev_cnt = int(getattr(row, "event_count", len(s_seq)))
             dur = float(getattr(row, "duration_sec", 0.0))
             if ev_cnt >= 5:
                 durations_full.append(dur)
@@ -149,6 +176,8 @@ class Order1MarkovSequenceScorer:
         if not parsed_seqs:
             self.is_fitted = False
             return self
+
+        self._build_log_prob_cache()
 
         # Compute clean baseline NLL distribution
         nlls = [self._sequence_nll(s)[0] for s in parsed_seqs]
@@ -171,19 +200,29 @@ class Order1MarkovSequenceScorer:
         """Return `(mean_negative_log_likelihood, unseen_transition_ratio)` for a template sequence."""
         if not seq:
             return 0.0, 0.0
-        vocab_size = max(len(self.vocab), 1)
-        tokens = [self.START_TOKEN, *seq, self.END_TOKEN]
+        if not getattr(self, "_log_probs", None) and self.unigram_totals:
+            self._build_log_prob_cache()
+        get_lp = self._log_probs.get
+        get_unseen = self._unseen_log_prob.get
+        default_u = self._default_unseen_log_prob
+
         nll_sum = 0.0
         unseen_cnt = 0
-        steps = len(tokens) - 1
-        for a, b in zip(tokens[:-1], tokens[1:]):
-            c_ab = self.bigram_counts.get(a, Counter()).get(b, 0)
-            c_a = self.unigram_totals.get(a, 0)
-            if c_ab == 0:
+        prev = self.START_TOKEN
+        for tok in seq:
+            lp = get_lp((prev, tok))
+            if lp is None:
                 unseen_cnt += 1
-            prob = (c_ab + self.laplace_alpha) / (c_a + self.laplace_alpha * vocab_size)
-            nll_sum += -math.log(max(prob, 1e-12))
-        return nll_sum / max(steps, 1), unseen_cnt / max(steps, 1)
+                lp = get_unseen(prev, default_u)
+            nll_sum += lp
+            prev = tok
+        lp_end = get_lp((prev, self.END_TOKEN))
+        if lp_end is None:
+            unseen_cnt += 1
+            lp_end = get_unseen(prev, default_u)
+        nll_sum += lp_end
+        steps = len(seq) + 1
+        return nll_sum / steps, unseen_cnt / steps
 
     def score_sessions(self, sessions_df: pd.DataFrame) -> pd.DataFrame:
         """Score every entity session returning NLL, unseen ratio, duration z-score, and combined raw score."""
@@ -249,6 +288,63 @@ class Order1MarkovSequenceScorer:
         return pd.DataFrame(rows)
 
 
+def _past_rolling_median_mad(
+    arr: np.ndarray,
+    w_arr: np.ndarray,
+    history: int,
+    min_history: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Vectorized strictly past-only rolling median and MAD with monotonic segment resets."""
+    n = len(arr)
+    med_out = np.full(n, np.nan, dtype=float)
+    mad_out = np.full(n, np.nan, dtype=float)
+    if n == 0:
+        return med_out, mad_out
+
+    # Identify segment boundaries where window_index resets (e.g., concatenated splits)
+    breaks = np.where(w_arr[1:] <= w_arr[:-1])[0] + 1
+    starts = np.concatenate(([0], breaks))
+    ends = np.concatenate((breaks, [n]))
+
+    for s, e in zip(starts, ends):
+        seg = arr[s:e]
+        L = len(seg)
+        if L <= min_history:
+            continue
+
+        # Prefix positions [min_history .. min(L, history))
+        prefix_end = min(L, history)
+        for pos in range(min_history, prefix_end):
+            past = seg[:pos]
+            valid = past[~np.isnan(past)]
+            if len(valid) >= min_history:
+                m = float(np.median(valid))
+                med_out[s + pos] = m
+                mad_out[s + pos] = float(np.median(np.abs(valid - m)))
+
+        if L > history:
+            windows = np.lib.stride_tricks.sliding_window_view(seg[:-1], history)
+            # windows[k] corresponds to seg[k : k + history] -> past window for pos = k + history
+            if not np.isnan(seg).any():
+                meds = np.median(windows, axis=1)
+                mads = np.median(np.abs(windows - meds[:, None]), axis=1)
+                med_out[s + history : e] = meds
+                mad_out[s + history : e] = mads
+            else:
+                valid_cnt = np.sum(~np.isnan(windows), axis=1)
+                ok = valid_cnt >= min_history
+                if np.any(ok):
+                    sub_w = windows[ok]
+                    meds = np.nanmedian(sub_w, axis=1)
+                    mads = np.nanmedian(np.abs(sub_w - meds[:, None]), axis=1)
+                    out_slice_med = med_out[s + history : e]
+                    out_slice_mad = mad_out[s + history : e]
+                    out_slice_med[ok] = meds
+                    out_slice_mad[ok] = mads
+
+    return med_out, mad_out
+
+
 class AnomalyAgent:
     """Agent 2: 3-Channel calibrated anomaly detector with benign-burst suppression."""
 
@@ -310,21 +406,14 @@ class AnomalyAgent:
                 idxs = grp.index.to_numpy()
                 arr = vals.iloc[idxs].to_numpy(dtype=float)
                 w_arr = grp["window_index"].astype(int).to_numpy()
-                seg_start = 0
-                for pos in range(len(arr)):
-                    if pos > 0 and w_arr[pos] <= w_arr[pos - 1]:
-                        seg_start = pos
-                    cur = arr[pos]
-                    if math.isnan(cur):
-                        continue
-                    p_start = max(seg_start, pos - self.history)
-                    past = arr[p_start:pos]
-                    valid_past = past[~np.isnan(past)]
-                    if len(valid_past) >= 3:
-                        med = float(np.median(valid_past))
-                        excess[idxs[pos]] = max(0.0, cur - med)
-                    else:
-                        excess[idxs[pos]] = 0.0
+                meds, _ = _past_rolling_median_mad(arr, w_arr, history=self.history, min_history=3)
+                cur_ok = ~np.isnan(arr)
+                has_med = cur_ok & ~np.isnan(meds)
+                no_med = cur_ok & np.isnan(meds)
+                seg_exc = np.full(len(arr), np.nan, dtype=float)
+                seg_exc[has_med] = np.maximum(0.0, arr[has_med] - meds[has_med])
+                seg_exc[no_med] = 0.0
+                excess[idxs] = seg_exc
             mat[col] = excess
 
         out = pd.DataFrame(index=windows_df.index)
@@ -357,62 +446,54 @@ class AnomalyAgent:
             missing_arr = grp["heartbeat_missing"].astype(bool).to_numpy()
             silent_arr = grp["consecutive_silent_mins"].astype(int).to_numpy()
 
-            metric_arrays = {
-                m: pd.to_numeric(grp[m], errors="coerce").to_numpy(dtype=float) for m in available_metrics
-            }
+            vol_med, vol_mad = _past_rolling_median_mad(vols, w_arr, self.history, self.min_history)
+            seg_best = np.zeros(len(grp), dtype=float)
+            seg_reason = np.full(len(grp), "", dtype=object)
 
-            seg_start = 0
-            for pos in range(len(grp)):
-                if pos > 0 and w_arr[pos] <= w_arr[pos - 1]:
-                    seg_start = pos
-                row_i = idxs[pos]
-                best_z = 0.0
-                best_reason = ""
+            # 1. Explicit heartbeat silence (crashed pod / service stops logging)
+            sil_mask = missing_arr & (~np.isnan(vol_med)) & (vol_med >= 2.0)
+            if np.any(sil_mask):
+                s_vals = silent_arr[sil_mask]
+                sil_z = np.where(s_vals == 1, 7.5, np.minimum(18.0, 9.5 + 1.8 * s_vals))
+                active_silence[idxs[sil_mask]] = True
+                seg_best[sil_mask] = sil_z
+                for p in np.where(sil_mask)[0]:
+                    seg_reason[p] = f"heartbeat_silence({int(silent_arr[p])}m)"
 
-                rel_pos = pos - seg_start
-                past_start = max(seg_start, pos - self.history)
-                past_vols = vols[past_start:pos]
-                past_vol_med = float(np.median(past_vols)) if len(past_vols) >= self.min_history else 0.0
+            # 2. Partial pod-drop / sudden volume collapse (e.g., 1 of 3 replicas killed)
+            drop_cand = (~missing_arr) & (~np.isnan(vol_med)) & (vol_med >= 20.0)
+            if np.any(drop_cand):
+                ratio = np.divide(vols, np.maximum(vol_med, 1.0), where=drop_cand, out=np.ones_like(vols))
+                scale_v = np.maximum(1.4826 * np.nan_to_num(vol_mad, nan=0.0), vol_med * 0.08)
+                drop_z = np.divide(vol_med - vols, scale_v, where=drop_cand, out=np.zeros_like(vols))
+                hit_drop = drop_cand & (ratio <= 0.68) & (drop_z >= 4.0) & (np.minimum(12.0, drop_z) > seg_best)
+                if np.any(hit_drop):
+                    seg_best[hit_drop] = np.minimum(12.0, drop_z[hit_drop])
+                    for p in np.where(hit_drop)[0]:
+                        seg_reason[p] = f"volume_drop({ratio[p]:.2f}x)"
 
-                # 1. Explicit heartbeat silence (crashed pod / service stops logging)
-                if missing_arr[pos] and past_vol_med >= 2.0:
-                    s_mins = int(silent_arr[pos])
-                    silence_z = 7.5 if s_mins == 1 else min(18.0, 9.5 + 1.8 * s_mins)
-                    active_silence[row_i] = True
-                    if silence_z > best_z:
-                        best_z = silence_z
-                        best_reason = f"heartbeat_silence({s_mins}m)"
+            # 3. Past-only rolling Median/MAD across all observed numeric metrics
+            for m_name in available_metrics:
+                arr = pd.to_numeric(grp[m_name], errors="coerce").to_numpy(dtype=float)
+                if np.isnan(arr).all():
+                    continue
+                med, mad = _past_rolling_median_mad(arr, w_arr, self.history, self.min_history)
+                valid = (~np.isnan(arr)) & (~np.isnan(med))
+                if not np.any(valid):
+                    continue
+                scale = np.maximum(1.4826 * np.nan_to_num(mad, nan=0.0), CH1_METRIC_FLOORS[m_name])
+                z_arr = np.zeros(len(arr), dtype=float)
+                z_arr[valid] = np.maximum(0.0, (arr[valid] - med[valid]) / scale[valid])
+                z_cap = np.minimum(15.0, z_arr)
+                better = valid & (z_cap > seg_best)
+                if np.any(better):
+                    seg_best[better] = z_cap[better]
+                    for p in np.where(better)[0]:
+                        seg_reason[p] = f"{m_name}={arr[p]:.3g} (med={med[p]:.3g}, z={z_arr[p]:.1f})"
 
-                # 2. Partial pod-drop / sudden volume collapse (e.g., 1 of 3 replicas killed)
-                if not missing_arr[pos] and len(past_vols) >= self.min_history and past_vol_med >= 20.0:
-                    past_vol_mad = float(np.median(np.abs(past_vols - past_vol_med)))
-                    drop_ratio = vols[pos] / max(past_vol_med, 1.0)
-                    if drop_ratio <= 0.68:
-                        drop_z = (past_vol_med - vols[pos]) / max(1.4826 * past_vol_mad, past_vol_med * 0.08)
-                        if drop_z >= 4.0 and drop_z > best_z:
-                            best_z = min(12.0, drop_z)
-                            best_reason = f"volume_drop({drop_ratio:.2f}x)"
-
-                # 3. Past-only rolling Median/MAD across all observed numeric metrics
-                if rel_pos >= self.min_history:
-                    for m_name, arr in metric_arrays.items():
-                        cur = arr[pos]
-                        if math.isnan(cur):
-                            continue
-                        past_slice = arr[past_start:pos]
-                        valid_past = past_slice[~np.isnan(past_slice)]
-                        if len(valid_past) < self.min_history:
-                            continue
-                        med = float(np.median(valid_past))
-                        mad = float(np.median(np.abs(valid_past - med)))
-                        scale = max(1.4826 * mad, CH1_METRIC_FLOORS[m_name])
-                        z = max(0.0, (cur - med) / scale)
-                        if z > best_z:
-                            best_z = min(15.0, z)
-                            best_reason = f"{m_name}={cur:.3g} (med={med:.3g}, z={z:.1f})"
-
-                raw_scores[row_i] = best_z
-                reasons[row_i] = best_reason
+            raw_scores[idxs] = seg_best
+            for local_i, row_i in enumerate(idxs):
+                reasons[row_i] = str(seg_reason[local_i])
 
         out_scores = pd.Series(0.0, index=windows_df.index, dtype=float)
         out_reasons = pd.Series("", index=windows_df.index, dtype=object)
@@ -427,13 +508,17 @@ class AnomalyAgent:
         self,
         windows_df: pd.DataFrame,
         sessions_df: pd.DataFrame | None = None,
+        precomputed_scored_sessions: pd.DataFrame | None = None,
     ) -> tuple[pd.Series, pd.DataFrame]:
         """Compute Channel 3 sequence/entropy score per window plus optional scored entity sessions."""
-        scored_sessions = (
-            self.markov_scorer.score_sessions(sessions_df)
-            if (sessions_df is not None and not sessions_df.empty)
-            else pd.DataFrame()
-        )
+        if precomputed_scored_sessions is not None:
+            scored_sessions = precomputed_scored_sessions
+        else:
+            scored_sessions = (
+                self.markov_scorer.score_sessions(sessions_df)
+                if (sessions_df is not None and not sessions_df.empty)
+                else pd.DataFrame()
+            )
 
         # Map entity-session max raw score onto (service, window_index)
         entity_win_max: dict[tuple[str, int], float] = {}
@@ -456,18 +541,18 @@ class AnomalyAgent:
             unseen = grp["unseen_template_count"].astype(float).to_numpy()
             w_idxs = grp["window_index"].astype(int).to_numpy()
 
-            for pos in range(len(grp)):
-                row_i = idxs[pos]
-                ent_z = 0.0
-                if pos >= self.min_history:
-                    past_e = ent[max(0, pos - self.history) : pos]
-                    med_e = float(np.median(past_e))
-                    mad_e = float(np.median(np.abs(past_e - med_e)))
-                    ent_z = abs(ent[pos] - med_e) / max(1.4826 * mad_e, 0.35)
-                unseen_boost = min(8.0, unseen[pos] * 2.2) if pos >= self.min_history else 0.0
-                ent_score = max(ent_z, unseen_boost)
-                sess_score = entity_win_max.get((str(service), int(w_idxs[pos])), 0.0)
-                scores[row_i] = min(15.0, max(ent_score, sess_score))
+            med_e, mad_e = _past_rolling_median_mad(ent, w_idxs, self.history, self.min_history)
+            valid = ~np.isnan(med_e)
+            ent_z = np.zeros(len(grp), dtype=float)
+            if np.any(valid):
+                ent_z[valid] = np.abs(ent[valid] - med_e[valid]) / np.maximum(1.4826 * np.nan_to_num(mad_e[valid], nan=0.0), 0.35)
+            unseen_boost = np.where(valid, np.minimum(8.0, unseen * 2.2), 0.0)
+            ent_score = np.maximum(ent_z, unseen_boost)
+            if entity_win_max:
+                sess_scores = np.array([entity_win_max.get((str(service), int(w)), 0.0) for w in w_idxs], dtype=float)
+                scores[idxs] = np.minimum(15.0, np.maximum(ent_score, sess_scores))
+            else:
+                scores[idxs] = np.minimum(15.0, ent_score)
 
         out = pd.Series(0.0, index=windows_df.index, dtype=float)
         out.iloc[df["_orig_idx"].to_numpy()] = scores
@@ -542,6 +627,7 @@ class AnomalyAgent:
             self.ch2_threshold = 0.15
 
         # 3. Fit Channel 3 Order-1 Markov + lifecycle duration on clean sessions
+        clean_scored_sess: pd.DataFrame | None = None
         if clean_sessions_df is not None and not clean_sessions_df.empty:
             self.markov_scorer.fit(clean_sessions_df)
             clean_scored_sess = self.markov_scorer.score_sessions(clean_sessions_df)
@@ -550,7 +636,11 @@ class AnomalyAgent:
                 # Strict >0.0 entity threshold calibrated on clean sessions
                 q_ent = float(np.quantile(sess_scores, 1.0 - min(self.alpha, 0.01)))
                 self.entity_threshold = max(q_ent * 1.15, 5.0)
-        ch3_raw, _ = self._compute_ch3_window_raw(clean_windows_df, clean_sessions_df)
+        ch3_raw, _ = self._compute_ch3_window_raw(
+            clean_windows_df,
+            clean_sessions_df,
+            precomputed_scored_sessions=clean_scored_sess,
+        )
         self.ch3_median = max(0.0, float(np.median(ch3_raw)))
         ch3_q = float(np.quantile(ch3_raw, 1.0 - self.alpha))
         self.ch3_threshold = max(ch3_q, 4.5, self.ch3_median + 1.5)
@@ -769,6 +859,70 @@ class AnomalyAgent:
 
         findings.sort(key=lambda f: (f.window_index, f.service))
         return findings
+
+    def score_windows_frame(
+        self,
+        windows_df: pd.DataFrame,
+        sessions_df: pd.DataFrame | None = None,
+    ) -> pd.DataFrame:
+        """Vectorized fast scorer returning a DataFrame (ideal for 100k+ row batch training/evaluation)."""
+        if windows_df.empty:
+            return pd.DataFrame(
+                columns=[
+                    "window_index",
+                    "service",
+                    "anomaly_score",
+                    "ch1_metric_score",
+                    "ch2_iforest_score",
+                    "ch3_sequence_score",
+                    "is_anomalous",
+                    "early_warning",
+                ]
+            )
+        if not self.is_fitted:
+            min_w = int(windows_df["window_index"].min())
+            max_w = int(windows_df["window_index"].max())
+            warmup_end = min_w + max(6, int((max_w - min_w + 1) * 0.3))
+            warmup = windows_df[windows_df["window_index"] <= warmup_end]
+            self.fit(warmup if len(warmup) >= 10 else windows_df, clean_sessions_df=sessions_df)
+
+        ch1_raw, _, active_silence = self._compute_ch1_raw_series(windows_df)
+        ch2_raw = self._score_iforest_raw(windows_df)
+        ch3_raw, _ = self._compute_ch3_window_raw(windows_df, sessions_df)
+
+        def _vec_sigmoid(raw_arr: np.ndarray, med_val: float, thr_val: float) -> np.ndarray:
+            denom = max(thr_val - med_val, 1e-3)
+            norm = (raw_arr - med_val) / denom
+            logit = np.clip(3.2 * (norm - 0.92), -20.0, 20.0)
+            probs = 1.0 / (1.0 + np.exp(-logit))
+            probs = np.where((np.isnan(raw_arr)) | (raw_arr <= 0.0), 0.0, np.clip(probs, 0.0, 0.995))
+            return np.round(probs, 4)
+
+        c1 = _vec_sigmoid(ch1_raw.to_numpy(dtype=float), self.ch1_median, self.ch1_threshold)
+        sil_mask = active_silence.to_numpy(dtype=bool)
+        if np.any(sil_mask):
+            s_mins = windows_df["consecutive_silent_mins"].astype(int).to_numpy()
+            sil_floor = np.where(s_mins == 1, 0.78, np.minimum(0.98, 0.86 + 0.03 * s_mins))
+            c1 = np.where(sil_mask, np.maximum(c1, sil_floor), c1)
+
+        c2 = _vec_sigmoid(np.asarray(ch2_raw, dtype=float), self.ch2_median, self.ch2_threshold)
+        c3 = _vec_sigmoid(ch3_raw.to_numpy(dtype=float), self.ch3_median, self.ch3_threshold)
+        fused = np.round(1.0 - (1.0 - c1) * (1.0 - c2) * (1.0 - c3), 4)
+        is_anom = (fused >= self.fused_threshold).astype(int)
+        early_warn = ((is_anom == 0) & (fused >= 0.35)).astype(int)
+
+        return pd.DataFrame(
+            {
+                "window_index": windows_df["window_index"].astype(int).to_numpy(),
+                "service": windows_df["service"].astype(str).to_numpy(),
+                "anomaly_score": fused,
+                "ch1_metric_score": c1,
+                "ch2_iforest_score": c2,
+                "ch3_sequence_score": c3,
+                "is_anomalous": is_anom,
+                "early_warning": early_warn,
+            }
+        ).sort_values(["window_index", "service"]).reset_index(drop=True)
 
     def save(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)

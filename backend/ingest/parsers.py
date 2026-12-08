@@ -1,7 +1,7 @@
 """Agent 1: Multi-format log parsers + Drain3 template miner.
 
 Attributions:
-- LogHub open benchmark log formats (OpenStack, HDFS, BGL):
+- LogHub open benchmark log formats (OpenStack, HDFS, BGL, Hadoop):
   Zhu et al., "Loghub: A Large Collection of System Log Datasets for AI-driven Log Analytics", IEEE ISSRE 2023.
 - AIOpsArena microservice telemetry format (log.csv / metric / trace).
 - Drain3 log template mining library (Apache-2.0).
@@ -62,6 +62,30 @@ BGL_RE = re.compile(
     r"(?P<message>.*)$"
 )
 
+HADOOP_RE = re.compile(
+    r"^(?P<ts>\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2},\d{3})\s+"
+    r"(?P<level>[A-Z]+)\s+"
+    r"\[(?P<thread>[^\]]+)\]\s+"
+    r"(?P<component>[^:\s]+):\s*(?P<message>.*)$"
+)
+HADOOP_APP_RE = re.compile(r"\b(application_\d+_\d+)\b")
+HADOOP_JOB_OR_ATTEMPT_RE = re.compile(r"\b(?:appattempt|attempt|job|container)_(\d+_\d+)(?:_\d+)?\b")
+HADOOP_APPMASTER_CONTAINER_RE = re.compile(r"container_.*_000001(?:\.log)?$", re.IGNORECASE)
+JAVA_STACKTRACE_RE = re.compile(
+    r"^(?:at\s+[a-zA-Z0-9_.$<>]+\(|Caused by:|\.\.\.\s*\d+\s+more|[a-zA-Z0-9_.$]+(?:Exception|Error)(?::|$|\s))"
+)
+
+# Pre-compiled fast masking regexes mirroring Drain3 MaskingInstruction order
+_MASK_BLK = re.compile(r"\bblk_-?\d+\b")
+_MASK_TRACE_REQ = re.compile(r"\breq-[0-9a-zA-Z-]{6,}\b")
+_MASK_TRACE_EQ = re.compile(r"(?<=trace_id=)[0-9a-zA-Z-]{6,}\b")
+_MASK_TRACE_HY = re.compile(r"(?<=trace-id=)[0-9a-zA-Z-]{6,}\b")
+_MASK_UUID = re.compile(r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b")
+_MASK_IP = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?\b")
+_MASK_HEX_0X = re.compile(r"\b0x[0-9a-fA-F]+\b")
+_MASK_HEX_16 = re.compile(r"\b[0-9a-fA-F]{16,}\b")
+_MASK_NUM = re.compile(r"\b-?\d+(?:\.\d+)?\b")
+
 ISO_LOG_RE = re.compile(
     r"^(?P<ts>\d{4}-\d{2}-\d{2}[T\s]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)\s+"
     r"(?:\[?(?P<level>DEBUG|INFO|WARN|WARNING|ERROR|ERR|FATAL|CRITICAL)\]?)\s+"
@@ -76,7 +100,7 @@ ERROR_CODE_RE = re.compile(
     r"HTTP[_\s]?(\d{3})"
     r"|SQLSTATE\[?([A-Z0-9]+)\]?"
     r"|StatusCode\.([A-Z][A-Z0-9_]+)"
-    r"|rpc\s+error:\s*code\s*=\s*([A-Za-z][A-Za-z0-9_]+)"
+    r"|(?:rpc\s+error:\s*)?code\s*=\s*([A-Z][a-zA-Z0-9_]+)"
     r"|code[=:]\s*(\d{3,4})"
     r"|status[=:]\s*(\d{3})"
     r"|([A-Z][a-zA-Z]+(?:Error|Exception))"
@@ -135,9 +159,11 @@ def extract_error_code(message: str) -> str | None:
     if match.group(2):
         return f"SQLSTATE_{match.group(2)}"
     if match.group(3):
-        return f"GRPC_{match.group(3).upper()}"
+        val = match.group(3).upper()
+        return None if val == "OK" else f"GRPC_{val}"
     if match.group(4):
-        return f"GRPC_{match.group(4).upper()}"
+        val = match.group(4).upper()
+        return None if val == "OK" else f"GRPC_{val}"
     if match.group(5):
         code = int(match.group(5))
         return f"CODE_{code}" if code >= 400 else None
@@ -201,6 +227,64 @@ def _make_log_id(case_id: str, line_num: int, raw_hint: str = "") -> str:
     return f"{case_id}-L{line_num:06d}-{digest}"
 
 
+def resolve_hadoop_context(source_path: Path | None) -> tuple[str | None, str | None, str | None]:
+    """Derive `(service, component, entity_id)` from a Hadoop container log path.
+
+    - `service`: `mr-appmaster` for `container_*_000001` else `mr-task-worker`
+    - `component`: container filename (e.g. `container_1445062781478_0011_01_000001.log`)
+    - `entity_id`: parent folder `application_*` (or derived from container filename)
+    """
+    if source_path is None:
+        return None, None, None
+    container_name = source_path.name
+    service = "mr-appmaster" if HADOOP_APPMASTER_CONTAINER_RE.search(container_name) else "mr-task-worker"
+    parent_name = source_path.parent.name if source_path.parent else ""
+    entity_id: str | None = None
+    if parent_name.startswith("application_"):
+        entity_id = parent_name
+    else:
+        m = HADOOP_JOB_OR_ATTEMPT_RE.search(container_name)
+        if m:
+            entity_id = f"application_{m.group(1)}"
+    return service, container_name, entity_id
+
+
+def _parse_hadoop_timestamp(ts_str: str) -> datetime:
+    """Fast parser for Hadoop Log4j timestamps (`YYYY-MM-DD HH:MM:SS,fff`) in UTC."""
+    return datetime(
+        year=int(ts_str[0:4]),
+        month=int(ts_str[5:7]),
+        day=int(ts_str[8:10]),
+        hour=int(ts_str[11:13]),
+        minute=int(ts_str[14:16]),
+        second=int(ts_str[17:19]),
+        microsecond=int(ts_str[20:23]) * 1000,
+        tzinfo=timezone.utc,
+    )
+
+
+def _fast_mask_text(text: str) -> str:
+    """Fast C-level substring-guarded equivalent of Drain3's masking instructions."""
+    s = text
+    if "blk_" in s:
+        s = _MASK_BLK.sub("<BLK>", s)
+    if "req-" in s:
+        s = _MASK_TRACE_REQ.sub("<TRACE>", s)
+    if "trace_id=" in s:
+        s = _MASK_TRACE_EQ.sub("<TRACE>", s)
+    if "trace-id=" in s:
+        s = _MASK_TRACE_HY.sub("<TRACE>", s)
+    if "-" in s and len(s) >= 36:
+        s = _MASK_UUID.sub("<UUID>", s)
+    if "." in s:
+        s = _MASK_IP.sub("<IP>", s)
+    if "0x" in s:
+        s = _MASK_HEX_0X.sub("<HEX>", s)
+    if len(s) >= 16:
+        s = _MASK_HEX_16.sub("<HEX>", s)
+    return _MASK_NUM.sub("<NUM>", s)
+
+
 class DrainTemplateMiner:
     """Drain3 template miner with domain-specific regex masking and fast masked-string cache."""
 
@@ -211,6 +295,7 @@ class DrainTemplateMiner:
         max_children: int = 100,
         max_clusters: int = 1024,
         use_mask_cache: bool = True,
+        max_cache_size: int = 250_000,
     ) -> None:
         cfg = TemplateMinerConfig()
         cfg.drain_depth = depth
@@ -233,29 +318,49 @@ class DrainTemplateMiner:
         ]
         self.miner = TemplateMiner(config=cfg)
         self.use_mask_cache = use_mask_cache
+        self.max_cache_size = max_cache_size
         self._masked_to_cluster_id: dict[str, int] = {}
+        self._cluster_id_to_pair: dict[int, tuple[str, str]] = {0: ("T0000", "<EMPTY>")}
 
-    def mine(self, message: str) -> tuple[str, str]:
-        """Mine a log message and return `(template_id, template_text)`."""
+    def mine_id(self, message: str) -> int:
+        """Mine a log message and return its integer Drain3 `cluster_id` (0 for empty)."""
         text = message.strip() if message else ""
         if not text:
-            return "T0000", "<EMPTY>"
+            return 0
 
         if self.use_mask_cache:
-            masked = self.miner.masker.mask(text)
+            masked = _fast_mask_text(text)
             cached_cid = self._masked_to_cluster_id.get(masked)
             if cached_cid is not None:
-                cluster = self.miner.drain.id_to_cluster.get(cached_cid)
-                if cluster is not None:
-                    return f"T{cached_cid:04d}", cluster.get_template()
+                return cached_cid
             result = self.miner.add_log_message(text)
             cid = int(result["cluster_id"])
-            self._masked_to_cluster_id[masked] = cid
-            return f"T{cid:04d}", str(result["template_mined"])
+            self._cluster_id_to_pair[cid] = (f"T{cid:04d}", str(result["template_mined"]))
+            if len(self._masked_to_cluster_id) < self.max_cache_size:
+                self._masked_to_cluster_id[masked] = cid
+            return cid
 
         result = self.miner.add_log_message(text)
         cid = int(result["cluster_id"])
-        return f"T{cid:04d}", str(result["template_mined"])
+        self._cluster_id_to_pair[cid] = (f"T{cid:04d}", str(result["template_mined"]))
+        return cid
+
+    def get_template_pair(self, cid: int) -> tuple[str, str]:
+        """Return cached `(template_id, template_text)` for an integer `cluster_id`."""
+        pair = self._cluster_id_to_pair.get(cid)
+        if pair is not None:
+            return pair
+        cluster = self.miner.drain.id_to_cluster.get(cid)
+        if cluster is not None:
+            pair = (f"T{cid:04d}", cluster.get_template())
+            self._cluster_id_to_pair[cid] = pair
+            return pair
+        return f"T{cid:04d}", "<UNKNOWN>"
+
+    def mine(self, message: str) -> tuple[str, str]:
+        """Mine a log message and return `(template_id, template_text)`."""
+        cid = self.mine_id(message)
+        return self.get_template_pair(cid)
 
     @property
     def cluster_count(self) -> int:
@@ -268,6 +373,27 @@ class LogParserAgent:
     def __init__(self, template_miner: DrainTemplateMiner | None = None) -> None:
         self.template_miner = template_miner or DrainTemplateMiner()
         self._last_timestamp: datetime | None = None
+        self._last_severity: SeverityLevel = "INFO"
+        self._last_service: str | None = None
+        self._last_component: str | None = None
+        self._last_entity_id: str | None = None
+
+    def reset_stream_state(self) -> None:
+        """Reset multiline continuation state between independent log files."""
+        self._last_timestamp = None
+        self._last_severity = "INFO"
+        self._last_service = None
+        self._last_component = None
+        self._last_entity_id = None
+
+    def _record_stream_state(self, event: NormalizedLogEvent) -> NormalizedLogEvent:
+        if event.timestamp.year > 1970:
+            self._last_timestamp = event.timestamp
+        self._last_severity = event.severity
+        self._last_service = event.service
+        self._last_component = event.component
+        self._last_entity_id = event.entity_id
+        return event
 
     def parse_line(
         self,
@@ -275,8 +401,9 @@ class LogParserAgent:
         case_id: str,
         line_num: int,
         format_hint: str | None = None,
+        source_path: Path | None = None,
     ) -> NormalizedLogEvent | None:
-        """Parse a single raw log line across JSONL, OpenStack, HDFS, BGL, or ISO formats."""
+        """Parse a single raw log line across JSONL, OpenStack, HDFS, BGL, Hadoop, or ISO formats."""
         stripped = line.strip()
         if not stripped:
             return None
@@ -284,27 +411,34 @@ class LogParserAgent:
         if format_hint == "jsonl" or stripped.startswith("{"):
             parsed = self._parse_jsonl(stripped, case_id, line_num)
             if parsed is not None:
-                return parsed
+                return self._record_stream_state(parsed)
 
         if format_hint in {None, "openstack"}:
             parsed = self._parse_openstack(stripped, case_id, line_num)
             if parsed is not None:
-                return parsed
+                return self._record_stream_state(parsed)
+
+        if format_hint in {None, "hadoop"}:
+            parsed = self._parse_hadoop(stripped, case_id, line_num, source_path=source_path)
+            if parsed is not None:
+                return self._record_stream_state(parsed)
+            if format_hint == "hadoop":
+                return self._parse_hadoop_continuation(stripped, case_id, line_num, source_path=source_path)
 
         if format_hint in {None, "hdfs"}:
             parsed = self._parse_hdfs(stripped, case_id, line_num)
             if parsed is not None:
-                return parsed
+                return self._record_stream_state(parsed)
 
         if format_hint in {None, "bgl"}:
             parsed = self._parse_bgl(stripped, case_id, line_num)
             if parsed is not None:
-                return parsed
+                return self._record_stream_state(parsed)
 
         if format_hint in {None, "iso"}:
             parsed = self._parse_iso(stripped, case_id, line_num)
             if parsed is not None:
-                return parsed
+                return self._record_stream_state(parsed)
 
         return self._parse_fallback(stripped, case_id, line_num)
 
@@ -314,17 +448,22 @@ class LogParserAgent:
         case_id: str,
         format_hint: str | None = None,
         max_lines: int | None = None,
+        source_path: Path | None = None,
     ) -> list[NormalizedLogEvent]:
         """Parse an iterable of raw log lines into normalized events."""
-        self._last_timestamp = None
+        self.reset_stream_state()
         events: list[NormalizedLogEvent] = []
         for idx, line in enumerate(lines):
             if max_lines is not None and idx >= max_lines:
                 break
-            event = self.parse_line(line, case_id=case_id, line_num=idx, format_hint=format_hint)
+            event = self.parse_line(
+                line,
+                case_id=case_id,
+                line_num=idx,
+                format_hint=format_hint,
+                source_path=source_path,
+            )
             if event is not None:
-                if event.timestamp.year > 1970:
-                    self._last_timestamp = event.timestamp
                 events.append(event)
         return events
 
@@ -337,7 +476,13 @@ class LogParserAgent:
     ) -> list[NormalizedLogEvent]:
         """Parse a text/JSONL log file from disk."""
         with path.open("r", encoding="utf-8", errors="replace") as handle:
-            return self.parse_lines(handle, case_id=case_id, format_hint=format_hint, max_lines=max_lines)
+            return self.parse_lines(
+                handle,
+                case_id=case_id,
+                format_hint=format_hint,
+                max_lines=max_lines,
+                source_path=path,
+            )
 
     def parse_aiops_log_csv_chunks(
         self,
@@ -695,23 +840,123 @@ class LogParserAgent:
             mem_pct=mem_pct,
         )
 
-    def _parse_fallback(self, line: str, case_id: str, line_num: int) -> NormalizedLogEvent:
-        severity = infer_severity_from_message(line, default="INFO")
-        template_id, template_text = self.template_miner.mine(line)
-        ts = self._last_timestamp or datetime(1970, 1, 1, tzinfo=timezone.utc)
+    def _parse_hadoop(
+        self,
+        line: str,
+        case_id: str,
+        line_num: int,
+        source_path: Path | None = None,
+    ) -> NormalizedLogEvent | None:
+        m = HADOOP_RE.match(line)
+        if not m:
+            return None
+
+        ts = _parse_hadoop_timestamp(m.group("ts"))
+        severity = normalize_severity(m.group("level"))
+        logger_component = m.group("component")
+        message = m.group("message").strip()
+
+        ctx_svc, ctx_comp, ctx_entity = resolve_hadoop_context(source_path)
+        if ctx_svc is not None:
+            service = ctx_svc
+        elif "mrappmaster" in logger_component.lower() or "mrappmaster" in message.lower():
+            service = "mr-appmaster"
+        else:
+            service = "mr-task-worker"
+
+        component = ctx_comp or logger_component
+        entity_id = ctx_entity
+        if entity_id is None:
+            app_match = HADOOP_APP_RE.search(message)
+            if app_match:
+                entity_id = app_match.group(1)
+            else:
+                att_match = HADOOP_JOB_OR_ATTEMPT_RE.search(message)
+                if att_match:
+                    entity_id = f"application_{att_match.group(1)}"
+
+        error_code = extract_error_code(message)
+        template_id, template_text = self.template_miner.mine(message)
         return NormalizedLogEvent(
             log_id=_make_log_id(case_id, line_num),
             case_id=case_id,
             timestamp=ts,
-            service="unknown-service",
-            component="unknown",
+            service=service,
+            component=component,
+            severity=severity,
+            error_code=error_code,
+            template_id=template_id,
+            template_text=template_text,
+            raw_message=message,
+            trace_id=None,
+            entity_id=entity_id,
+            latency_ms=None,
+            cpu_pct=None,
+            mem_pct=None,
+        )
+
+    def _parse_hadoop_continuation(
+        self,
+        line: str,
+        case_id: str,
+        line_num: int,
+        source_path: Path | None = None,
+    ) -> NormalizedLogEvent:
+        """Handle multiline Java stack traces following a Hadoop Log4j entry."""
+        ctx_svc, ctx_comp, ctx_entity = resolve_hadoop_context(source_path)
+        ts = self._last_timestamp or datetime(1970, 1, 1, tzinfo=timezone.utc)
+        if self._last_severity in {"ERROR", "FATAL"}:
+            severity: SeverityLevel = "ERROR"
+        else:
+            severity = infer_severity_from_message(line, default=self._last_severity)
+
+        service = ctx_svc or self._last_service or "mr-task-worker"
+        component = ctx_comp or self._last_component or "unknown"
+        entity_id = ctx_entity or self._last_entity_id
+        if entity_id is None:
+            app_match = HADOOP_APP_RE.search(line)
+            if app_match:
+                entity_id = app_match.group(1)
+
+        template_id, template_text = self.template_miner.mine(line)
+        return NormalizedLogEvent(
+            log_id=_make_log_id(case_id, line_num),
+            case_id=case_id,
+            timestamp=ts,
+            service=service,
+            component=component,
             severity=severity,
             error_code=extract_error_code(line),
             template_id=template_id,
             template_text=template_text,
             raw_message=line,
             trace_id=None,
-            entity_id=None,
+            entity_id=entity_id,
+            latency_ms=None,
+            cpu_pct=None,
+            mem_pct=None,
+        )
+
+    def _parse_fallback(self, line: str, case_id: str, line_num: int) -> NormalizedLogEvent:
+        if JAVA_STACKTRACE_RE.match(line) and self._last_severity in {"ERROR", "FATAL"}:
+            severity: SeverityLevel = "ERROR"
+        else:
+            severity = infer_severity_from_message(line, default="INFO")
+        template_id, template_text = self.template_miner.mine(line)
+        ts = self._last_timestamp or datetime(1970, 1, 1, tzinfo=timezone.utc)
+        return NormalizedLogEvent(
+            log_id=_make_log_id(case_id, line_num),
+            case_id=case_id,
+            timestamp=ts,
+            service=self._last_service if JAVA_STACKTRACE_RE.match(line) and self._last_service else "unknown-service",
+            component=self._last_component if JAVA_STACKTRACE_RE.match(line) and self._last_component else "unknown",
+            severity=severity,
+            error_code=extract_error_code(line),
+            template_id=template_id,
+            template_text=template_text,
+            raw_message=line,
+            trace_id=None,
+            entity_id=self._last_entity_id if JAVA_STACKTRACE_RE.match(line) else None,
             latency_ms=None,
             cpu_pct=None,
             mem_pct=None,

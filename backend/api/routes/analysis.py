@@ -70,18 +70,27 @@ def get_case_timeseries(
         return TimeSeriesResponse(case_id=resolved_id, metric=metric or "error_rate")
 
     # Attach precomputed causal Agent 2 anomaly scores & flags
-    anom_map = {
-        (f.window_index, f.service): (float(f.anomaly_score), bool(f.is_anomalous))
-        for f in entry.all_findings
-    }
-    df["anomaly_score"] = [
-        anom_map.get((int(w), str(s)), (0.0, False))[0]
-        for w, s in zip(df["window_index"], df["service"])
-    ]
-    df["is_anomalous"] = [
-        anom_map.get((int(w), str(s)), (0.0, False))[1]
-        for w, s in zip(df["window_index"], df["service"])
-    ]
+    if entry.findings_df is not None:
+        df = df.merge(
+            entry.findings_df[["window_index", "service", "anomaly_score", "is_anomalous"]],
+            on=["window_index", "service"],
+            how="left",
+        )
+        df["anomaly_score"] = df["anomaly_score"].fillna(0.0).astype(float)
+        df["is_anomalous"] = df["is_anomalous"].fillna(0).astype(bool)
+    else:
+        anom_map = {
+            (f.window_index, f.service): (float(f.anomaly_score), bool(f.is_anomalous))
+            for f in entry.all_findings
+        }
+        df["anomaly_score"] = [
+            anom_map.get((int(w), str(s)), (0.0, False))[0]
+            for w, s in zip(df["window_index"], df["service"])
+        ]
+        df["is_anomalous"] = [
+            anom_map.get((int(w), str(s)), (0.0, False))[1]
+            for w, s in zip(df["window_index"], df["service"])
+        ]
 
     all_services = sorted(df["service"].dropna().astype(str).unique().tolist())
     available_metrics = [

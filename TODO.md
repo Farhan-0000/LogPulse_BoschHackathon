@@ -6,3 +6,4 @@ Non-blocking polish items deferred after Phase 6 completion:
 - [ ] Rebuild `logpulse-v2:edge` Docker image (`docker compose -f docker/docker-compose.v2.yml build`) if deploying containerized version with the post-audit refreshed weights/DB.
 - [ ] Migrate `recharts` from `v2.15` to `v3.x` when upgrading frontend dependencies post-hackathon.
 - [ ] Sync legacy v1 `docs/ARCHITECTURE.md` and `docs/PLAN.md` to mirror v2 `README.md` if archive documentation cleanup is desired.
+- [ ] Deduplicate overlapping AIOpsArena `single/{Case-1,Case-2}` fault timestamps against `complex/Case-1` in `splits.py` (mark `single/*` as `demo_only` if desired for strict zero-overlap AIOpsArena cross-case evaluation).

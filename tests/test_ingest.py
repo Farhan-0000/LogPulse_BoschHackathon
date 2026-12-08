@@ -14,10 +14,14 @@ from backend.config import Settings, get_settings
 from backend.ingest.cli import run_ingest
 from backend.ingest.features import (
     build_aiops_case_features,
+    build_bgl_stream_features,
     build_entity_sessions_df,
+    build_hadoop_stream_features,
+    build_hdfs_stream_features,
     build_telemetry_windows_df,
     dataframe_to_telemetry_windows,
     events_to_dataframe,
+    has_timeout_or_restart,
 )
 from backend.ingest.parsers import DrainTemplateMiner, LogParserAgent, extract_error_code
 from backend.ingest.scenarios import generate_all_scenarios
@@ -175,7 +179,52 @@ def test_drain3_masking_and_multi_format_parsers() -> None:
     assert extract_error_code("Failed to export traces, error code: StatusCode.UNIMPLEMENTED") == "GRPC_UNIMPLEMENTED"
     assert extract_error_code("Transient error StatusCode.UNAVAILABLE encountered") == "GRPC_UNAVAILABLE"
     assert extract_error_code("rpc error: code = DeadlineExceeded desc = context") == "GRPC_DEADLINEEXCEEDED"
+    assert extract_error_code("stream failed: code = Unavailable retry=2") == "GRPC_UNAVAILABLE"
+    assert extract_error_code("grpc call completed with code = OK") is None
     assert extract_error_code("Error parsing metadata: error=invalid value key=content-type") == "ERR_INVALID_VALUE"
+
+    # Hadoop Log4j parser + container role mapping + multiline Java stack trace inheritance
+    am_path = Path("data/raw_slices/Hadoop/application_1445062781478_0011/container_1445062781478_0011_01_000001.log")
+    worker_path = Path("data/raw_slices/Hadoop/application_1445062781478_0011/container_1445062781478_0011_01_000002.log")
+    hadoop_lines = [
+        "2015-10-17 15:40:45,929 ERROR [main] org.apache.hadoop.mapreduce.v2.app.MRAppMaster: Task attempt failed",
+        "java.io.IOException: Bad response from datanode 10.86.164.9:50010",
+        "\tat org.apache.hadoop.hdfs.DFSOutputStream$DataStreamer.run(DFSOutputStream.java:898)",
+        "2015-10-17 15:40:46,059 INFO [main] org.apache.hadoop.mapred.TaskAttemptListenerImpl: Progress updated",
+    ]
+    hadoop_events = agent.parse_lines(hadoop_lines, case_id="hadoop_test", format_hint="hadoop", source_path=am_path)
+    assert len(hadoop_events) == 4
+    assert hadoop_events[0].service == "mr-appmaster"
+    assert hadoop_events[0].component == "container_1445062781478_0011_01_000001.log"
+    assert hadoop_events[0].entity_id == "application_1445062781478_0011"
+    assert hadoop_events[0].severity == "ERROR"
+    assert hadoop_events[0].cpu_pct is None and hadoop_events[0].mem_pct is None and hadoop_events[0].latency_ms is None
+    # Multiline Java stack trace inherits timestamp & ERROR severity from preceding ERROR
+    assert hadoop_events[1].timestamp == hadoop_events[0].timestamp
+    assert hadoop_events[1].severity == "ERROR"
+    assert hadoop_events[1].error_code == "IOException"
+    assert hadoop_events[2].timestamp == hadoop_events[0].timestamp
+    assert hadoop_events[2].severity == "ERROR"
+    assert hadoop_events[2].service == "mr-appmaster"
+    assert hadoop_events[2].entity_id == "application_1445062781478_0011"
+    assert hadoop_events[3].severity == "INFO"
+
+    ev_worker = agent.parse_line(
+        "2015-10-17 15:41:01,100 INFO [main] org.apache.hadoop.mapred.YarnChild: Executing task",
+        case_id="hadoop_test",
+        line_num=10,
+        format_hint="hadoop",
+        source_path=worker_path,
+    )
+    assert ev_worker is not None
+    assert ev_worker.service == "mr-task-worker"
+    assert ev_worker.component == "container_1445062781478_0011_01_000002.log"
+    assert ev_worker.entity_id == "application_1445062781478_0011"
+
+    # Trace-id stripping in TIMEOUT_OR_RESTART_RE (Caveat #2 regression check)
+    assert has_timeout_or_restart("healthy batch complete trace_id=req-oom-00-01 latency_ms=12") is False
+    assert has_timeout_or_restart("healthy batch complete trace_id=timeout-999") is False
+    assert has_timeout_or_restart("kernel oom-killer invoked trace_id=req-oom-00-01") is True
 
     # JSONL
     jsonl_line = json.dumps(
@@ -221,34 +270,112 @@ def test_dense_grid_heartbeat_silence_and_zero_fabrication() -> None:
 
 def test_zero_label_leakage_in_features_module() -> None:
     src = Path(__file__).resolve().parent.parent / "backend" / "ingest" / "features.py"
-    code_lines = [
-        ln for ln in src.read_text(encoding="utf-8").splitlines()
-        if not ln.strip().startswith("#") and "groundtruth.json" not in ln.strip()[:0]
-    ]
-    # Verify no file open/read references groundtruth or anomaly_labels anywhere in executable code
+    # Verify no executable code references raw label files or BGL alert group
     non_doc = src.read_text(encoding="utf-8").split('"""')[2:]
     body = "".join(non_doc[i] for i in range(0, len(non_doc), 2))
-    assert "groundtruth" not in body.lower()
-    assert "anomaly_labels" not in body.lower()
+    body_lower = body.lower()
+    assert "groundtruth" not in body_lower
+    assert "anomaly_labels" not in body_lower
+    assert "anomaly_label" not in body_lower
+    assert "abnormal_label" not in body_lower
+    assert 'm.group("alert")' not in body_lower
+    assert "m.group('alert')" not in body_lower
 
 
-def test_aiops_case1_smoke_features_and_edges() -> None:
+def test_aiops_single_and_complex_smoke_features_and_edges() -> None:
     cfg = get_settings()
-    case1_dir = cfg.raw_slices_dir / "AIOpsArena" / "Case-1"
-    if not case1_dir.exists():
-        pytest.skip("AIOpsArena Case-1 not present on disk")
+    for split, case_id in (("single", "aiops_single_case1_test"), ("complex", "aiops_complex_case1_test")):
+        case_dir = cfg.raw_slices_dir / "AIOpsArena" / split / "Case-1"
+        if not case_dir.exists():
+            pytest.skip(f"AIOpsArena/{split}/Case-1 not present on disk")
 
-    windows_df, logs_df, edges_df = build_aiops_case_features(
-        case_dir=case1_dir, case_id="aiops_case1_test", max_rows=500
+        windows_df, logs_df, edges_df = build_aiops_case_features(
+            case_dir=case_dir, case_id=case_id, max_rows=500
+        )
+        assert not windows_df.empty
+        assert not logs_df.empty
+        assert not edges_df.empty
+        assert {"source_service", "target_service", "call_count"}.issubset(edges_df.columns)
+        assert not any(c.endswith("_x") or c.endswith("_y") or "cmdb_id" in c for c in windows_df.columns)
+        # Dense grid check: every service has identical window count
+        counts_per_svc = windows_df.groupby("service")["window_index"].nunique()
+        assert counts_per_svc.nunique() == 1
+        # 100% of TelemetryWindow.sample_log_ids exist in sampled_logs_df
+        stored_ids = set(logs_df["log_id"].astype(str).tolist())
+        for raw_ids in windows_df["sample_log_ids"].tolist():
+            for lid in json.loads(raw_ids):
+                assert lid in stored_ids
+
+
+def test_streaming_hdfs_bgl_and_hadoop_builders(tmp_path: Path) -> None:
+    # 1. HDFS streaming builder (synthetic + real smoke)
+    hdfs_file = tmp_path / "hdfs_sample.log"
+    hdfs_file.write_text(
+        "\n".join(
+            [
+                "081109 203518 143 INFO dfs.DataNode$DataXceiver: Receiving block blk_-100 src: /10.0.0.1:5001 dest: /10.0.0.2:50010",
+                "081109 203519 35 INFO dfs.FSNamesystem: BLOCK* NameSystem.allocateBlock: /job.jar. blk_-100",
+                "081109 203725 145 WARN dfs.DataNode$PacketResponder: PacketResponder 1 for block blk_-100 terminating",
+                "081109 203730 145 ERROR dfs.DataNode$DataXceiver: Exception in receiveBlock for block blk_-200 timeout",
+            ]
+        ),
+        encoding="utf-8",
     )
-    assert not windows_df.empty
-    assert not logs_df.empty
-    assert not edges_df.empty
-    assert {"source_service", "target_service", "call_count"}.issubset(edges_df.columns)
-    assert not any(c.endswith("_x") or c.endswith("_y") or "cmdb_id" in c for c in windows_df.columns)
-    # Dense grid check: every service has identical window count
-    counts_per_svc = windows_df.groupby("service")["window_index"].nunique()
-    assert counts_per_svc.nunique() == 1
+    h_win, h_logs, h_sess = build_hdfs_stream_features(hdfs_file, case_id="hdfs_unit")
+    # 3 dense minutes (20:35, 20:36, 20:37) x 2 services (hdfs-datanode, hdfs-namenode) = 6 rows
+    assert len(h_win) == 6
+    assert h_win["cpu_mean_pct"].isna().all() and h_win["mem_mean_pct"].isna().all()
+    assert set(h_sess["entity_id"].tolist()) == {"blk_-100", "blk_-200"}
+    stored_h_ids = set(h_logs["log_id"].astype(str).tolist())
+    for raw_ids in h_win["sample_log_ids"].tolist():
+        assert set(json.loads(raw_ids)).issubset(stored_h_ids)
+
+    # 2. BGL streaming builder sparse-span guard (>7 days apart -> only 2 observed active minutes, not 15k!)
+    bgl_file = tmp_path / "bgl_sparse.log"
+    bgl_file.write_text(
+        "\n".join(
+            [
+                "- 1117838570 2005.06.03 R02-M1-N0-C:J12-U11 2005-06-03-15.42.50.363779 R02-M1-N0-C:J12-U11 RAS KERNEL INFO cache corrected",
+                "KERNDTLB 1119048170 2005.06.17 R02-M1-N0-C:J12-U11 2005-06-17-15.42.50.675872 R02-M1-N0-C:J12-U11 RAS KERNEL FATAL data TLB error",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    b_win, b_logs = build_bgl_stream_features(bgl_file, case_id="bgl_unit", max_dense_minutes=10_080)
+    assert b_win["window_index"].nunique() == 2
+    assert int(b_win["error_count"].sum()) == 1
+    assert b_win["cpu_mean_pct"].isna().all()
+    stored_b_ids = set(b_logs["log_id"].astype(str).tolist())
+    for raw_ids in b_win["sample_log_ids"].tolist():
+        assert set(json.loads(raw_ids)).issubset(stored_b_ids)
+
+    # 3. Hadoop streaming builder (application_*/container_*.log, ignoring abnormal_label.txt)
+    had_root = tmp_path / "Hadoop"
+    app_dir = had_root / "application_1445062781478_0011"
+    app_dir.mkdir(parents=True)
+    (had_root / "abnormal_label.txt").write_text("application_1445062781478_0011\n", encoding="utf-8")
+    (app_dir / "container_1445062781478_0011_01_000001.log").write_text(
+        "\n".join(
+            [
+                "2015-10-17 15:37:56,547 INFO [main] org.apache.hadoop.mapreduce.v2.app.MRAppMaster: Created MRAppMaster",
+                "2015-10-17 15:38:01,100 ERROR [main] org.apache.hadoop.hdfs.DFSClient: Block failure",
+                "java.io.IOException: Bad response from datanode",
+                "\tat org.apache.hadoop.hdfs.DFSClient.run(DFSClient.java:100)",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    (app_dir / "container_1445062781478_0011_01_000002.log").write_text(
+        "2015-10-17 15:38:05,200 INFO [main] org.apache.hadoop.mapred.YarnChild: Task finished\n",
+        encoding="utf-8",
+    )
+    had_win, had_logs, had_sess = build_hadoop_stream_features(had_root, case_id="hadoop_unit")
+    assert set(had_win["service"].unique().tolist()) == {"mr-appmaster", "mr-task-worker"}
+    assert len(had_sess) == 1 and had_sess.iloc[0]["entity_id"] == "application_1445062781478_0011"
+    assert int(had_win[had_win["service"] == "mr-appmaster"]["error_count"].sum()) == 3  # ERROR + 2 stacktrace lines
+    stored_had_ids = set(had_logs["log_id"].astype(str).tolist())
+    for raw_ids in had_win["sample_log_ids"].tolist():
+        assert set(json.loads(raw_ids)).issubset(stored_had_ids)
 
 
 def test_openstack_entity_sessions_smoke() -> None:
@@ -333,7 +460,20 @@ def test_cli_smoke_end_to_end(tmp_path: Path) -> None:
     db_path = tmp_path / "smoke.db"
     report = run_ingest(smoke=True, force=True, out_dir=out_dir, db_path=db_path)
     assert report["mode"] == "smoke"
-    assert report["cases_in_db"] >= 5
+    assert report["cases_in_db"] == 15
+    assert report["total_elapsed_s"] < 15.0
+
+    # Verify 100% of TelemetryWindow.sample_log_ids exist in SQLite across all 15 cases
+    store = LogPulseStore(db_path)
+    for case in store.list_cases():
+        windows = store.get_telemetry_windows(case.case_id)
+        cited: set[str] = set()
+        for w in windows:
+            cited.update(w.sample_log_ids)
+        if cited:
+            verified = store.verify_log_ids(case.case_id, cited)
+            assert verified == cited, f"Missing sample_log_ids in SQLite for {case.case_id}"
+
     # Second run without force should hit checkpoints cleanly
     report2 = run_ingest(smoke=True, force=False, out_dir=out_dir, db_path=db_path)
     assert all(d["status"] == "skipped_cached" for d in report2["datasets"] if d["status"] != "missing_raw_source")

@@ -139,3 +139,64 @@ class StaticZScoreBaseline:
 
         findings.sort(key=lambda f: (f.window_index, f.service))
         return findings
+
+    def score_dataframe_fast(self, windows_df: pd.DataFrame) -> pd.DataFrame:
+        """Vectorized equivalent of `score_dataframe` returning `[window_index, service, baseline_triggered, base_score]`."""
+        if windows_df.empty:
+            return pd.DataFrame(columns=["window_index", "service", "baseline_triggered", "base_score"])
+
+        df = windows_df.sort_values(["service", "window_index"]).reset_index(drop=True)
+        z_vols = np.zeros(len(df), dtype=float)
+        for _, grp in df.groupby("service", sort=False):
+            idxs = grp.index.to_numpy()
+            vols = grp["log_volume"].astype(float).to_numpy()
+            L = len(vols)
+            if L <= self.min_history:
+                continue
+            prefix_end = min(L, self.history)
+            for pos in range(self.min_history, prefix_end):
+                past = vols[:pos]
+                mv = float(np.mean(past))
+                sv = float(np.std(past))
+                if sv > 1e-6:
+                    z_vols[idxs[pos]] = (vols[pos] - mv) / sv
+                elif vols[pos] > mv * 2.0 and mv > 0:
+                    z_vols[idxs[pos]] = 4.0
+            if L > self.history:
+                win = np.lib.stride_tricks.sliding_window_view(vols[:-1], self.history)
+                mv = np.mean(win, axis=1)
+                sv = np.std(win, axis=1)
+                cur = vols[self.history :]
+                zv = np.where(
+                    sv > 1e-6,
+                    (cur - mv) / np.where(sv > 1e-6, sv, 1.0),
+                    np.where((cur > mv * 2.0) & (mv > 0.0), 4.0, 0.0),
+                )
+                z_vols[idxs[self.history :]] = zv
+
+        err = pd.to_numeric(df["error_rate"], errors="coerce").fillna(0.0).to_numpy(dtype=float)
+        cpu = pd.to_numeric(df["cpu_mean_pct"], errors="coerce").to_numpy(dtype=float) if "cpu_mean_pct" in df.columns else np.full(len(df), np.nan)
+        mem = pd.to_numeric(df["mem_mean_pct"], errors="coerce").to_numpy(dtype=float) if "mem_mean_pct" in df.columns else np.full(len(df), np.nan)
+        lat = pd.to_numeric(df["p95_latency_ms"], errors="coerce").to_numpy(dtype=float) if "p95_latency_ms" in df.columns else np.full(len(df), np.nan)
+
+        trig = (
+            (z_vols >= self.z_threshold)
+            | (err >= self.error_rate_threshold)
+            | ((~np.isnan(cpu)) & (cpu >= self.cpu_threshold))
+            | ((~np.isnan(mem)) & (mem >= self.mem_threshold))
+            | ((~np.isnan(lat)) & (lat >= self.latency_threshold_ms))
+        )
+        raw_score = np.maximum(
+            np.minimum(1.0, np.maximum(0.0, z_vols) / 6.0),
+            np.where(err > 0.0, np.minimum(1.0, err / max(self.error_rate_threshold, 1e-6) * 0.6), 0.0),
+        )
+        raw_score = np.maximum(raw_score, np.where(trig, 0.85, 0.05))
+        score = np.round(np.clip(np.where(trig, raw_score, np.minimum(0.35, raw_score)), 0.0, 1.0), 4)
+        return pd.DataFrame(
+            {
+                "window_index": df["window_index"].astype(int).to_numpy(),
+                "service": df["service"].astype(str).to_numpy(),
+                "baseline_triggered": trig.astype(int),
+                "base_score": score,
+            }
+        )

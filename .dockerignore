@@ -33,8 +33,10 @@ frontend/dist/
 *.csv
 data/raw_slices/
 data/raw_slices/AIOpsArena/
-data/raw_slices/BGL/BGL.log
-data/raw_slices/OpenStack/openstack_normal*.log
+data/raw_slices/BGL/
+data/raw_slices/Hadoop/
+data/raw_slices/HDFS_v1/
+data/raw_slices/OpenStack/
 data/logpulse.db
 data/eval_results.json
 data/processed/v2_smoke/

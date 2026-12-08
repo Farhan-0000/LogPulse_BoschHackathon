@@ -1,6 +1,7 @@
-"""Dense (service, 1m) feature grid, entity-session builder, and AIOpsArena multimodal extractor.
+"""Dense (service, 1m) feature grid, entity-session builder, streaming LogHub/Hadoop builders, and AIOpsArena multimodal extractor.
 
-Strictly zero label leakage: NEVER reads `groundtruth.json` or `anomaly_labels.txt`.
+Strictly zero label leakage: NEVER reads groundtruth.json, anomaly_labels.txt, anomaly_label.csv,
+abnormal_label.txt, or BGL's leading alert column.
 Never fabricates missing CPU/memory/latency defaults (leaves unobserved metrics as NaN/None).
 """
 
@@ -11,21 +12,88 @@ import logging
 import math
 import re
 from collections import Counter, defaultdict
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Iterable
+from typing import Any, Iterable
 
 import numpy as np
 import pandas as pd
 
-from backend.ingest.parsers import LogParserAgent, normalize_aiops_cmdb_id
+from backend.ingest.parsers import (
+    BGL_RE,
+    HADOOP_RE,
+    HDFS_BLOCK_RE,
+    HDFS_RE,
+    DrainTemplateMiner,
+    LogParserAgent,
+    _make_log_id,
+    _parse_hadoop_timestamp,
+    extract_error_code,
+    infer_severity_from_message,
+    normalize_aiops_cmdb_id,
+    normalize_severity,
+    resolve_hadoop_context,
+)
 from backend.schemas import NormalizedLogEvent, TelemetryWindow
 
 logger = logging.getLogger(__name__)
 
+TRACE_ID_KV_RE = re.compile(r"\btrace_id=\S+", re.IGNORECASE)
 TIMEOUT_OR_RESTART_RE = re.compile(
     r"(?<![A-Za-z0-9_-])(?:oom[- ]?killer|oom|timeout|timed out|restart|restarting|restarted|killed|deadlock|connection refused|pool exhausted|crashloop|evicted|terminating)(?![A-Za-z0-9_-])",
     re.IGNORECASE,
 )
+
+SEV_RANK: dict[str, int] = {"FATAL": 0, "ERROR": 1, "WARN": 2, "INFO": 3, "DEBUG": 4}
+LOG_DF_COLUMNS = [
+    "log_id",
+    "case_id",
+    "timestamp",
+    "service",
+    "component",
+    "severity",
+    "error_code",
+    "template_id",
+    "template_text",
+    "raw_message",
+    "trace_id",
+    "entity_id",
+    "latency_ms",
+    "cpu_pct",
+    "mem_pct",
+]
+SESSION_COLUMNS = [
+    "entity_id",
+    "start_time",
+    "end_time",
+    "window_index",
+    "service",
+    "template_sequence",
+    "duration_sec",
+    "event_count",
+    "sample_log_ids",
+]
+
+
+def has_timeout_or_restart(message: str) -> bool:
+    """Return True if `message` contains a timeout/OOM/restart keyword outside `trace_id=...` tokens."""
+    if not message:
+        return False
+    if "trace_id=" in message or "TRACE_ID=" in message or "Trace_id=" in message:
+        cleaned = TRACE_ID_KV_RE.sub("", message)
+    else:
+        cleaned = message
+    return bool(TIMEOUT_OR_RESTART_RE.search(cleaned))
+
+
+def _series_timeout_or_restart(series: pd.Series) -> pd.Series:
+    """Vectorized timeout/OOM/restart keyword check stripping `trace_id=...` tokens first."""
+    return (
+        series.fillna("")
+        .astype(str)
+        .str.replace(TRACE_ID_KV_RE, "", regex=True)
+        .str.contains(TIMEOUT_OR_RESTART_RE)
+    )
 
 WINDOW_BASE_COLUMNS = [
     "window_index",
@@ -130,9 +198,7 @@ def build_telemetry_windows_df(
         work["window_start"] = work["timestamp"].dt.floor("min")
         work["is_error"] = work["severity"].isin(["ERROR", "FATAL"])
         work["is_warn"] = work["severity"] == "WARN"
-        work["is_timeout_restart"] = work["raw_message"].fillna("").astype(str).str.contains(
-            TIMEOUT_OR_RESTART_RE
-        )
+        work["is_timeout_restart"] = _series_timeout_or_restart(work["raw_message"])
 
     observed_services = sorted(work["service"].dropna().astype(str).unique().tolist()) if not work.empty else []
     services = sorted(set(observed_services) | set(all_services or []))
@@ -714,11 +780,12 @@ def build_aiops_case_features(
     case_id: str,
     parser: LogParserAgent | None = None,
     max_rows: int | None = None,
-    max_db_logs_per_window_service: int = 12,
+    max_db_logs_per_window_service: int = 6,
+    max_info_per_window_service: int = 2,
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     """Build dense `(service, 1m)` telemetry windows, indexed logs sample, and trace edges for AIOpsArena.
 
-    Strictly ignores `groundtruth/groundtruth.json` (zero label leakage).
+    Strictly ignores label files (zero label leakage).
     Returns `(windows_df, sampled_logs_df, service_edges_df)`.
     """
     agent = parser or LogParserAgent()
@@ -733,11 +800,10 @@ def build_aiops_case_features(
     warn_map: dict[tuple[str, pd.Timestamp], int] = defaultdict(int)
     tr_map: dict[tuple[str, pd.Timestamp], int] = defaultdict(int)
     tmpl_map: dict[tuple[str, pd.Timestamp], Counter[str]] = defaultdict(Counter)
-    sample_id_map: dict[tuple[str, pd.Timestamp], list[tuple[int, str]]] = defaultdict(list)
-    stored_log_rows: list[pd.DataFrame] = []
-    stored_counts: dict[tuple[str, pd.Timestamp], int] = defaultdict(int)
+    # Per-bucket priority-bounded sample rows: list of (sev_rank, ts_ns, row_dict)
+    bucket_samples: dict[tuple[str, pd.Timestamp], list[tuple[int, int, dict[str, Any]]]] = defaultdict(list)
+    bucket_info_counts: dict[tuple[str, pd.Timestamp], int] = defaultdict(int)
 
-    sev_rank = {"FATAL": 0, "ERROR": 1, "WARN": 2, "INFO": 3, "DEBUG": 4}
     all_services_set: set[str] = set()
     min_minute: pd.Timestamp | None = None
     max_minute: pd.Timestamp | None = None
@@ -747,8 +813,8 @@ def build_aiops_case_features(
             chunk["window_start"] = chunk["timestamp"].dt.floor("min")
             chunk["is_error"] = chunk["severity"].isin(["ERROR", "FATAL"])
             chunk["is_warn"] = chunk["severity"] == "WARN"
-            chunk["is_tr"] = chunk["raw_message"].str.contains(TIMEOUT_OR_RESTART_RE)
-            chunk["_sev_rank"] = chunk["severity"].map(sev_rank).fillna(3)
+            chunk["is_tr"] = _series_timeout_or_restart(chunk["raw_message"])
+            chunk["_sev_rank"] = chunk["severity"].map(SEV_RANK).fillna(3).astype(int)
 
             c_min = chunk["window_start"].min()
             c_max = chunk["window_start"].max()
@@ -756,7 +822,6 @@ def build_aiops_case_features(
             max_minute = c_max if max_minute is None or c_max > max_minute else max_minute
             all_services_set.update(chunk["service"].unique().tolist())
 
-            keep_indices: list[int] = []
             for (svc, w_start), grp in chunk.groupby(["service", "window_start"], sort=False):
                 key = (str(svc), pd.Timestamp(w_start))
                 vol_map[key] += int(len(grp))
@@ -765,48 +830,41 @@ def build_aiops_case_features(
                 tr_map[key] += int(grp["is_tr"].sum())
                 tmpl_map[key].update(grp["template_id"].tolist())
 
-                # Keep prioritized sample rows for SQLite indexing & TelemetryWindow.sample_log_ids
-                prioritized = grp.sort_values(["_sev_rank", "timestamp"])
-                already = stored_counts[key]
-                if already < max_db_logs_per_window_service:
-                    take = prioritized.iloc[: max_db_logs_per_window_service - already]
-                    keep_indices.extend(take.index.tolist())
-                    stored_counts[key] += len(take)
-                    for r_rank, lid in zip(take["_sev_rank"].tolist(), take["log_id"].tolist()):
-                        sample_id_map[key].append((int(r_rank), str(lid)))
-                else:
-                    # Ensure later-chunk ERROR/FATAL evidence is never dropped behind earlier INFO rows
-                    err_rows = prioritized[prioritized["_sev_rank"] <= 1].iloc[:4]
-                    if not err_rows.empty:
-                        keep_indices.extend(err_rows.index.tolist())
-                        for r_rank, lid in zip(err_rows["_sev_rank"].tolist(), err_rows["log_id"].tolist()):
-                            sample_id_map[key].append((int(r_rank), str(lid)))
+                # Prioritize FATAL/ERROR/WARN and cap INFO rows per (service, minute)
+                prioritized = grp.sort_values(["_sev_rank", "timestamp"]).head(max_db_logs_per_window_service)
+                bucket = bucket_samples[key]
+                for row_dict in prioritized[LOG_DF_COLUMNS + ["_sev_rank"]].to_dict(orient="records"):
+                    rank = int(row_dict.pop("_sev_rank"))
+                    ts_ns = int(pd.Timestamp(row_dict["timestamp"]).value)
+                    if rank >= 3:
+                        if bucket_info_counts[key] >= max_info_per_window_service or len(bucket) >= max_db_logs_per_window_service:
+                            continue
+                        bucket.append((rank, ts_ns, row_dict))
+                        bucket_info_counts[key] += 1
+                    else:
+                        if len(bucket) < max_db_logs_per_window_service:
+                            bucket.append((rank, ts_ns, row_dict))
+                        else:
+                            worst_idx = max(range(len(bucket)), key=lambda i: (bucket[i][0], bucket[i][1]))
+                            if bucket[worst_idx][0] > rank:
+                                if bucket[worst_idx][0] >= 3:
+                                    bucket_info_counts[key] -= 1
+                                bucket[worst_idx] = (rank, ts_ns, row_dict)
 
-            if keep_indices:
-                cols = [
-                    "log_id",
-                    "case_id",
-                    "timestamp",
-                    "service",
-                    "component",
-                    "severity",
-                    "error_code",
-                    "template_id",
-                    "template_text",
-                    "raw_message",
-                    "trace_id",
-                    "entity_id",
-                    "latency_ms",
-                    "cpu_pct",
-                    "mem_pct",
-                ]
-                stored_log_rows.append(chunk.loc[keep_indices, cols])
+    sample_id_map: dict[tuple[str, pd.Timestamp], list[str]] = {}
+    stored_dicts: list[dict[str, Any]] = []
+    for key, entries in bucket_samples.items():
+        entries.sort(key=lambda item: (item[0], item[1]))
+        sample_id_map[key] = [str(item[2]["log_id"]) for item in entries[:8]]
+        stored_dicts.extend(item[2] for item in entries)
 
     sampled_logs_df = (
-        pd.concat(stored_log_rows, ignore_index=True)
-        if stored_log_rows
+        pd.DataFrame(stored_dicts, columns=LOG_DF_COLUMNS)
+        if stored_dicts
         else events_to_dataframe([])
     )
+    if not sampled_logs_df.empty:
+        sampled_logs_df["timestamp"] = pd.to_datetime(sampled_logs_df["timestamp"], utc=True)
 
     # 2. Load container metrics, istio metrics, and trace edges + latency
     container_df = _load_aiops_container_metrics(container_dir, max_rows=max_rows)
@@ -856,8 +914,7 @@ def build_aiops_case_features(
                 entropy = 0.0
                 unseen = 0
 
-            s_ids_ranked = sorted(sample_id_map.get(key, []), key=lambda pair: pair[0])[:8]
-            s_ids = [lid for _, lid in s_ids_ranked]
+            s_ids = sample_id_map.get(key, [])[:8]
 
             records.append(
                 {
@@ -914,3 +971,800 @@ def build_aiops_case_features(
     extra_cols = [c for c in dense.columns if c not in WINDOW_BASE_COLUMNS]
     dense = dense[WINDOW_BASE_COLUMNS + extra_cols].sort_values(["window_index", "service"]).reset_index(drop=True)
     return dense, sampled_logs_df, edges_df
+
+
+class _BucketLogSampler:
+    """Bounded per-`(service, minute)` priority log sampler for multi-million-line streams.
+
+    Prioritizes `FATAL` > `ERROR` > `WARN` > `INFO` > `DEBUG` while capping `INFO`/`DEBUG`
+    rows so SQLite stays well under 300 MB and 100% of `TelemetryWindow.sample_log_ids`
+    are guaranteed to exist in `normalized_logs.parquet` and SQLite.
+    """
+
+    def __init__(self, max_total_per_bucket: int = 6, max_info_per_bucket: int = 2) -> None:
+        self.max_total = max_total_per_bucket
+        self.max_info = max_info_per_bucket
+        self._buckets: dict[tuple[str, int], list[tuple[int, float, tuple[Any, ...]]]] = defaultdict(list)
+        self._info_counts: dict[tuple[str, int], int] = defaultdict(int)
+
+    def consider(
+        self,
+        key: tuple[str, int],
+        sev_rank: int,
+        ts_epoch: float,
+        row_tuple: tuple[Any, ...],
+    ) -> bool:
+        bucket = self._buckets[key]
+        if sev_rank >= 3:
+            if self._info_counts[key] >= self.max_info or len(bucket) >= self.max_total:
+                return False
+            bucket.append((sev_rank, ts_epoch, row_tuple))
+            self._info_counts[key] += 1
+            return True
+
+        if len(bucket) < self.max_total:
+            bucket.append((sev_rank, ts_epoch, row_tuple))
+            return True
+
+        worst_idx = 0
+        worst_rank = bucket[0][0]
+        worst_ts = bucket[0][1]
+        for idx in range(1, len(bucket)):
+            r_k, r_ts, _ = bucket[idx]
+            if r_k > worst_rank or (r_k == worst_rank and r_ts > worst_ts):
+                worst_idx = idx
+                worst_rank = r_k
+                worst_ts = r_ts
+        if worst_rank > sev_rank:
+            if worst_rank >= 3:
+                self._info_counts[key] -= 1
+            bucket[worst_idx] = (sev_rank, ts_epoch, row_tuple)
+            return True
+        return False
+
+    def finalize(
+        self,
+        case_id: str,
+        template_miner: DrainTemplateMiner,
+        max_sample_ids: int = 6,
+    ) -> tuple[pd.DataFrame, dict[tuple[str, int], list[str]]]:
+        """Materialize kept tuples into `(sampled_logs_df, sample_id_map)`."""
+        sample_id_map: dict[tuple[str, int], list[str]] = {}
+        log_ids: list[str] = []
+        ts_epochs: list[float] = []
+        services: list[str] = []
+        components: list[str] = []
+        severities: list[str] = []
+        error_codes: list[str | None] = []
+        template_ids: list[str] = []
+        template_texts: list[str] = []
+        raw_messages: list[str] = []
+        trace_ids: list[str | None] = []
+        entity_ids: list[str | None] = []
+
+        for key, entries in self._buckets.items():
+            entries.sort(key=lambda item: (item[0], item[1]))
+            bucket_ids: list[str] = []
+            for _, _, tup in entries:
+                line_num, ts_ep, svc, comp, sev, cid, msg, ent_id, tr_id = tup
+                lid = _make_log_id(case_id, line_num)
+                tid, ttext = template_miner.get_template_pair(cid)
+                bucket_ids.append(lid)
+                log_ids.append(lid)
+                ts_epochs.append(ts_ep)
+                services.append(svc)
+                components.append(comp)
+                severities.append(sev)
+                error_codes.append(extract_error_code(msg))
+                template_ids.append(tid)
+                template_texts.append(ttext)
+                raw_messages.append(msg)
+                trace_ids.append(tr_id)
+                entity_ids.append(ent_id)
+            sample_id_map[key] = bucket_ids[:max_sample_ids]
+
+        if not log_ids:
+            return events_to_dataframe([]), sample_id_map
+
+        logs_df = pd.DataFrame(
+            {
+                "log_id": log_ids,
+                "case_id": case_id,
+                "timestamp": pd.to_datetime(ts_epochs, unit="s", utc=True),
+                "service": services,
+                "component": components,
+                "severity": severities,
+                "error_code": error_codes,
+                "template_id": template_ids,
+                "template_text": template_texts,
+                "raw_message": raw_messages,
+                "trace_id": trace_ids,
+                "entity_id": entity_ids,
+                "latency_ms": float("nan"),
+                "cpu_pct": float("nan"),
+                "mem_pct": float("nan"),
+            },
+            columns=LOG_DF_COLUMNS,
+        )
+        return logs_df, sample_id_map
+
+
+def _assemble_window_grid_from_stats(
+    vol_map: dict[tuple[str, int], int],
+    err_map: dict[tuple[str, int], int],
+    warn_map: dict[tuple[str, int], int],
+    tr_map: dict[tuple[str, int], int],
+    tmpl_map: dict[tuple[str, int], Counter[int]],
+    sample_id_map: dict[tuple[str, int], list[str]],
+    all_services: set[str],
+    observed_minutes: set[int],
+    max_dense_minutes: int = 10_080,
+) -> tuple[pd.DataFrame, dict[int, int]]:
+    """Assemble dense or sparse-guarded `(service, 1m)` telemetry window DataFrame from streaming stats."""
+    services = sorted(all_services)
+    if not services or not observed_minutes:
+        return pd.DataFrame(columns=WINDOW_BASE_COLUMNS), {}
+
+    min_ep = min(observed_minutes)
+    max_ep = max(observed_minutes)
+    span_mins = (max_ep - min_ep) // 60 + 1
+
+    if span_mins <= max_dense_minutes:
+        minute_epochs = list(range(min_ep, max_ep + 60, 60))
+    else:
+        logger.info(
+            "Sparse multi-day log span (%d mins > %d limit); indexing %d observed active minutes only.",
+            span_mins,
+            max_dense_minutes,
+            len(observed_minutes),
+        )
+        minute_epochs = sorted(observed_minutes)
+
+    minute_to_idx = {ep: idx for idx, ep in enumerate(minute_epochs)}
+    win_starts = pd.to_datetime(minute_epochs, unit="s", utc=True)
+    win_ends = win_starts + pd.Timedelta(minutes=1)
+
+    n_mins = len(minute_epochs)
+    n_total = len(services) * n_mins
+
+    col_w_idx: list[int] = []
+    col_w_start: list[Any] = []
+    col_w_end: list[Any] = []
+    col_svc: list[str] = []
+    col_vol: list[int] = []
+    col_err: list[int] = []
+    col_warn: list[int] = []
+    col_tr: list[int] = []
+    col_err_rate: list[float] = []
+    col_warn_rate: list[float] = []
+    col_entropy: list[float] = []
+    col_unseen: list[int] = []
+    col_missing: list[bool] = []
+    col_silent: list[int] = []
+    col_samples: list[str] = []
+
+    for svc in services:
+        seen_cids: set[int] = set()
+        initialized = False
+        silent_run = 0
+        for idx, ep in enumerate(minute_epochs):
+            key = (svc, ep)
+            vol = vol_map.get(key, 0)
+            col_w_idx.append(idx)
+            col_w_start.append(win_starts[idx])
+            col_w_end.append(win_ends[idx])
+            col_svc.append(svc)
+            col_vol.append(vol)
+
+            if vol == 0:
+                silent_run += 1
+                col_err.append(0)
+                col_warn.append(0)
+                col_tr.append(0)
+                col_err_rate.append(0.0)
+                col_warn_rate.append(0.0)
+                col_entropy.append(0.0)
+                col_unseen.append(0)
+                col_missing.append(True)
+                col_silent.append(silent_run)
+                col_samples.append("[]")
+            else:
+                silent_run = 0
+                err = err_map.get(key, 0)
+                warn = warn_map.get(key, 0)
+                tr = tr_map.get(key, 0)
+                t_counts = tmpl_map.get(key)
+                if t_counts:
+                    ent = _shannon_entropy(t_counts.values())
+                    if not initialized:
+                        unseen = 0
+                        initialized = True
+                    else:
+                        unseen = sum(1 for cid in t_counts if cid not in seen_cids)
+                    seen_cids.update(t_counts.keys())
+                else:
+                    ent = 0.0
+                    unseen = 0
+
+                col_err.append(err)
+                col_warn.append(warn)
+                col_tr.append(tr)
+                col_err_rate.append(round(err / vol, 6))
+                col_warn_rate.append(round(warn / vol, 6))
+                col_entropy.append(ent)
+                col_unseen.append(unseen)
+                col_missing.append(False)
+                col_silent.append(0)
+                s_ids = sample_id_map.get(key)
+                col_samples.append(json.dumps(s_ids) if s_ids else "[]")
+
+    nan_col = np.full(n_total, np.nan, dtype=float)
+    dense = pd.DataFrame(
+        {
+            "window_index": col_w_idx,
+            "window_start": col_w_start,
+            "window_end": col_w_end,
+            "service": col_svc,
+            "log_volume": col_vol,
+            "error_count": col_err,
+            "warn_count": col_warn,
+            "timeout_or_restart_count": col_tr,
+            "error_rate": col_err_rate,
+            "warn_rate": col_warn_rate,
+            "p95_latency_ms": nan_col,
+            "cpu_mean_pct": nan_col,
+            "mem_mean_pct": nan_col,
+            "template_entropy": col_entropy,
+            "unseen_template_count": col_unseen,
+            "heartbeat_missing": col_missing,
+            "consecutive_silent_mins": col_silent,
+            "sample_log_ids": col_samples,
+        },
+        columns=WINDOW_BASE_COLUMNS,
+    )
+    dense = dense.sort_values(["window_index", "service"]).reset_index(drop=True)
+    return dense, minute_to_idx
+
+
+def sample_logs_for_sqlite(
+    logs_df: pd.DataFrame,
+    windows_df: pd.DataFrame,
+    max_total_per_bucket: int = 24,
+    max_info_per_bucket: int = 8,
+) -> pd.DataFrame:
+    """Downsample a parsed logs DataFrame per `(service, minute)` for compact SQLite indexing.
+
+    Always preserves 100% of `TelemetryWindow.sample_log_ids`, plus prioritizes
+    `FATAL`/`ERROR`/`WARN` before capping `INFO`/`DEBUG` rows.
+    """
+    if logs_df.empty:
+        return logs_df
+
+    required_ids: set[str] = set()
+    if not windows_df.empty and "sample_log_ids" in windows_df.columns:
+        for raw_ids in windows_df["sample_log_ids"].tolist():
+            if isinstance(raw_ids, str):
+                try:
+                    required_ids.update(json.loads(raw_ids))
+                except json.JSONDecodeError:
+                    pass
+            elif isinstance(raw_ids, list):
+                required_ids.update(str(x) for x in raw_ids)
+
+    work = logs_df.copy()
+    work["timestamp"] = pd.to_datetime(work["timestamp"], utc=True)
+    work["_win_min"] = work["timestamp"].dt.floor("min")
+    work["_sev_rank"] = work["severity"].map(SEV_RANK).fillna(3).astype(int)
+    work["_is_req"] = work["log_id"].astype(str).isin(required_ids)
+
+    kept_parts: list[pd.DataFrame] = []
+    for _, grp in work.groupby(["service", "_win_min"], sort=False):
+        req_rows = grp[grp["_is_req"]]
+        non_req = grp[~grp["_is_req"]].sort_values(["_sev_rank", "timestamp"])
+
+        high_pri = non_req[non_req["_sev_rank"] <= 2]
+        low_pri = non_req[non_req["_sev_rank"] >= 3]
+
+        rem_total = max(0, max_total_per_bucket - len(req_rows))
+        take_high = high_pri.iloc[:rem_total]
+        rem_after_high = max(0, rem_total - len(take_high))
+        req_info = int((req_rows["_sev_rank"] >= 3).sum())
+        rem_info = max(0, min(rem_after_high, max_info_per_bucket - req_info))
+        take_low = low_pri.iloc[:rem_info]
+
+        parts = [p for p in (req_rows, take_high, take_low) if not p.empty]
+        if parts:
+            kept_parts.append(pd.concat(parts, ignore_index=False))
+
+    if not kept_parts:
+        return events_to_dataframe([])
+    out = pd.concat(kept_parts, ignore_index=True)
+    return out[LOG_DF_COLUMNS].drop_duplicates(subset=["log_id"], keep="first").reset_index(drop=True)
+
+
+def build_hdfs_stream_features(
+    log_path: Path,
+    case_id: str,
+    template_miner: DrainTemplateMiner | None = None,
+    max_lines: int | None = None,
+    max_total_per_bucket: int = 6,
+    max_info_per_bucket: int = 2,
+    max_sample_ids: int = 6,
+    max_session_sample_ids: int = 4,
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """Memory-safe streaming builder for full `HDFS_v1/HDFS.log` (11.1M+ lines).
+
+    Streams line-by-line with a single shared `DrainTemplateMiner` without materializing
+    Pydantic objects in RAM. Emits:
+    - `windows_df`: continuous dense 1-minute `(service, 1m)` telemetry grid
+    - `sampled_logs_df`: bounded representative logs (100% of `sample_log_ids` preserved)
+    - `entity_sessions_df`: per-`blk_*` block lifecycle template sequences
+    """
+    miner = template_miner or DrainTemplateMiner()
+    mine_id = miner.mine_id
+    sampler = _BucketLogSampler(
+        max_total_per_bucket=max_total_per_bucket,
+        max_info_per_bucket=max_info_per_bucket,
+    )
+
+    vol_map: dict[tuple[str, int], int] = defaultdict(int)
+    err_map: dict[tuple[str, int], int] = defaultdict(int)
+    warn_map: dict[tuple[str, int], int] = defaultdict(int)
+    tr_map: dict[tuple[str, int], int] = defaultdict(int)
+    tmpl_map: dict[tuple[str, int], Counter[int]] = defaultdict(Counter)
+    all_services: set[str] = set()
+    observed_minutes: set[int] = set()
+
+    # Single compact dict per blk_*: [start_ep, end_ep, seq_cids, sample_line_nums, dn_cnt, nn_cnt, core_cnt]
+    blk_sessions: dict[str, list[Any]] = {}
+    minute_cache: dict[tuple[str, str], int] = {}
+    svc_cache: dict[str, tuple[str, int]] = {}
+    svc_names = ("hdfs-datanode", "hdfs-namenode", "hdfs-core")
+
+    match_hdfs = HDFS_RE.match
+    search_blk = HDFS_BLOCK_RE.search
+    search_tr = TIMEOUT_OR_RESTART_RE.search
+    norm_sev = normalize_severity
+
+    lines_parsed = 0
+    with log_path.open("r", encoding="utf-8", errors="replace") as handle:
+        for line_num, raw_line in enumerate(handle):
+            if max_lines is not None and line_num >= max_lines:
+                break
+            m = match_hdfs(raw_line)
+            if m is None:
+                continue
+
+            date_str = m.group("date")
+            time_str = m.group("time")
+            min_key = (date_str, time_str[:4])
+            min_ep = minute_cache.get(min_key)
+            if min_ep is None:
+                min_ep = int(
+                    datetime(
+                        2000 + int(date_str[0:2]),
+                        int(date_str[2:4]),
+                        int(date_str[4:6]),
+                        int(time_str[0:2]),
+                        int(time_str[2:4]),
+                        0,
+                        tzinfo=timezone.utc,
+                    ).timestamp()
+                )
+                minute_cache[min_key] = min_ep
+            ts_ep = min_ep + int(time_str[4:6])
+
+            comp = m.group("component")
+            svc_pair = svc_cache.get(comp)
+            if svc_pair is None:
+                comp_lower = comp.lower()
+                if "datanode" in comp_lower or "fsdataset" in comp_lower or "blockreceiver" in comp_lower:
+                    svc_pair = ("hdfs-datanode", 0)
+                elif "namesystem" in comp_lower or "namenode" in comp_lower:
+                    svc_pair = ("hdfs-namenode", 1)
+                else:
+                    svc_pair = ("hdfs-core", 2)
+                svc_cache[comp] = svc_pair
+                all_services.add(svc_pair[0])
+            svc, svc_idx = svc_pair
+
+            sev = norm_sev(m.group("level"))
+            sev_rank = SEV_RANK.get(sev, 3)
+            message = m.group("message").strip()
+            cid = mine_id(message)
+
+            bkey = (svc, min_ep)
+            observed_minutes.add(min_ep)
+            vol_map[bkey] += 1
+            if sev_rank <= 1:
+                err_map[bkey] += 1
+            elif sev_rank == 2:
+                warn_map[bkey] += 1
+            if search_tr(message):
+                tr_map[bkey] += 1
+            tmpl_map[bkey][cid] += 1
+
+            blk_match = search_blk(message)
+            blk_id = blk_match.group(1) if blk_match is not None else None
+            if blk_id is not None:
+                entry = blk_sessions.get(blk_id)
+                if entry is None:
+                    entry = [ts_ep, ts_ep, [cid], [line_num], 0, 0, 0]
+                    entry[4 + svc_idx] = 1
+                    blk_sessions[blk_id] = entry
+                else:
+                    if ts_ep < entry[0]:
+                        entry[0] = ts_ep
+                    if ts_ep > entry[1]:
+                        entry[1] = ts_ep
+                    entry[2].append(cid)
+                    if len(entry[3]) < max_session_sample_ids:
+                        entry[3].append(line_num)
+                    entry[4 + svc_idx] += 1
+
+            sampler.consider(
+                bkey,
+                sev_rank,
+                float(ts_ep),
+                (line_num, float(ts_ep), svc, comp, sev, cid, message, blk_id, None),
+            )
+            lines_parsed += 1
+            if lines_parsed % 2_000_000 == 0:
+                logger.info(
+                    "HDFS stream progress: %dM lines parsed, %d blocks, %d Drain3 clusters...",
+                    lines_parsed // 1_000_000,
+                    len(blk_sessions),
+                    miner.cluster_count,
+                )
+
+    sampled_logs_df, sample_id_map = sampler.finalize(
+        case_id=case_id,
+        template_miner=miner,
+        max_sample_ids=max_sample_ids,
+    )
+    windows_df, minute_to_idx = _assemble_window_grid_from_stats(
+        vol_map=vol_map,
+        err_map=err_map,
+        warn_map=warn_map,
+        tr_map=tr_map,
+        tmpl_map=tmpl_map,
+        sample_id_map=sample_id_map,
+        all_services=all_services,
+        observed_minutes=observed_minutes,
+        max_dense_minutes=10_080,
+    )
+
+    if not blk_sessions:
+        sessions_df = pd.DataFrame(columns=SESSION_COLUMNS)
+    else:
+        cid_to_tid = {cid: miner.get_template_pair(cid)[0] for cid in miner._cluster_id_to_pair}
+        ent_ids: list[str] = []
+        start_eps: list[int] = []
+        end_eps: list[int] = []
+        win_idxs: list[int] = []
+        sess_svcs: list[str] = []
+        seq_jsons: list[str] = []
+        durs: list[float] = []
+        counts: list[int] = []
+        sess_samples: list[str] = []
+
+        for blk_id, entry in blk_sessions.items():
+            s_ep, e_ep, seq_cids, sample_lns, c0, c1, c2 = entry
+            dom_idx = 0 if (c0 >= c1 and c0 >= c2) else (1 if c1 >= c2 else 2)
+            start_min = (s_ep // 60) * 60
+            ent_ids.append(blk_id)
+            start_eps.append(s_ep)
+            end_eps.append(e_ep)
+            win_idxs.append(minute_to_idx.get(start_min, 0))
+            sess_svcs.append(svc_names[dom_idx])
+            seq_jsons.append(json.dumps([cid_to_tid.get(c, f"T{c:04d}") for c in seq_cids]))
+            durs.append(float(e_ep - s_ep))
+            counts.append(len(seq_cids))
+            sess_samples.append(json.dumps([_make_log_id(case_id, ln) for ln in sample_lns]))
+
+        sessions_df = pd.DataFrame(
+            {
+                "entity_id": ent_ids,
+                "start_time": pd.to_datetime(start_eps, unit="s", utc=True),
+                "end_time": pd.to_datetime(end_eps, unit="s", utc=True),
+                "window_index": win_idxs,
+                "service": sess_svcs,
+                "template_sequence": seq_jsons,
+                "duration_sec": durs,
+                "event_count": counts,
+                "sample_log_ids": sess_samples,
+            },
+            columns=SESSION_COLUMNS,
+        ).sort_values(["window_index", "start_time"]).reset_index(drop=True)
+
+    return windows_df, sampled_logs_df, sessions_df
+
+
+def build_bgl_stream_features(
+    log_path: Path,
+    case_id: str,
+    template_miner: DrainTemplateMiner | None = None,
+    max_lines: int | None = None,
+    max_dense_minutes: int = 10_080,
+    max_total_per_bucket: int = 4,
+    max_info_per_bucket: int = 1,
+    max_sample_ids: int = 4,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Memory-safe streaming builder for full `BGL/BGL.log` (4.75M+ lines, 214-day span).
+
+    NEVER reads the leading BGL alert column (zero label leakage) and applies the
+    sparse-span guard (`max_dense_minutes=10_080`) so observed active minutes are indexed
+    cleanly without materializing 300k+ empty minutes.
+    """
+    miner = template_miner or DrainTemplateMiner()
+    mine_id = miner.mine_id
+    sampler = _BucketLogSampler(
+        max_total_per_bucket=max_total_per_bucket,
+        max_info_per_bucket=max_info_per_bucket,
+    )
+
+    vol_map: dict[tuple[str, int], int] = defaultdict(int)
+    err_map: dict[tuple[str, int], int] = defaultdict(int)
+    warn_map: dict[tuple[str, int], int] = defaultdict(int)
+    tr_map: dict[tuple[str, int], int] = defaultdict(int)
+    tmpl_map: dict[tuple[str, int], Counter[int]] = defaultdict(Counter)
+    all_services: set[str] = set()
+    observed_minutes: set[int] = set()
+    svc_cache: dict[tuple[str, str], tuple[str, str]] = {}
+
+    match_bgl = BGL_RE.match
+    search_tr = TIMEOUT_OR_RESTART_RE.search
+    norm_sev = normalize_severity
+
+    lines_parsed = 0
+    with log_path.open("r", encoding="utf-8", errors="replace") as handle:
+        for line_num, raw_line in enumerate(handle):
+            if max_lines is not None and line_num >= max_lines:
+                break
+            m = match_bgl(raw_line)
+            if m is None:
+                continue
+
+            # Strictly ignore group("alert") to guarantee zero label leakage.
+            ts_ep = int(m.group("epoch"))
+            min_ep = (ts_ep // 60) * 60
+            sub_raw = m.group("subsystem")
+            comp_raw = m.group("component")
+            sc_key = (sub_raw, comp_raw)
+            sc_pair = svc_cache.get(sc_key)
+            if sc_pair is None:
+                comp_l = comp_raw.lower()
+                svc_name = f"bgl-{sub_raw.lower()}-{comp_l}"
+                sc_pair = (svc_name, comp_l)
+                svc_cache[sc_key] = sc_pair
+                all_services.add(svc_name)
+            svc, comp = sc_pair
+
+            node = m.group("node")
+            sev = norm_sev(m.group("level"))
+            sev_rank = SEV_RANK.get(sev, 3)
+            message = m.group("message").strip()
+            cid = mine_id(message)
+
+            bkey = (svc, min_ep)
+            observed_minutes.add(min_ep)
+            vol_map[bkey] += 1
+            if sev_rank <= 1:
+                err_map[bkey] += 1
+            elif sev_rank == 2:
+                warn_map[bkey] += 1
+            if search_tr(message):
+                tr_map[bkey] += 1
+            tmpl_map[bkey][cid] += 1
+
+            sampler.consider(
+                bkey,
+                sev_rank,
+                float(ts_ep),
+                (line_num, float(ts_ep), svc, comp, sev, cid, message, node, None),
+            )
+            lines_parsed += 1
+            if lines_parsed % 1_000_000 == 0:
+                logger.info(
+                    "BGL stream progress: %dM lines parsed, %d active mins, %d Drain3 clusters...",
+                    lines_parsed // 1_000_000,
+                    len(observed_minutes),
+                    miner.cluster_count,
+                )
+
+    sampled_logs_df, sample_id_map = sampler.finalize(
+        case_id=case_id,
+        template_miner=miner,
+        max_sample_ids=max_sample_ids,
+    )
+    windows_df, _ = _assemble_window_grid_from_stats(
+        vol_map=vol_map,
+        err_map=err_map,
+        warn_map=warn_map,
+        tr_map=tr_map,
+        tmpl_map=tmpl_map,
+        sample_id_map=sample_id_map,
+        all_services=all_services,
+        observed_minutes=observed_minutes,
+        max_dense_minutes=max_dense_minutes,
+    )
+    return windows_df, sampled_logs_df
+
+
+def build_hadoop_stream_features(
+    hadoop_root: Path,
+    case_id: str,
+    template_miner: DrainTemplateMiner | None = None,
+    max_lines: int | None = None,
+    max_total_per_bucket: int = 12,
+    max_info_per_bucket: int = 3,
+    max_sample_ids: int = 8,
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """Memory-safe streaming builder for LogHub `Hadoop/` (`application_*/container_*.log`).
+
+    Scans strictly `application_*` subdirectories and NEVER touches label files at root.
+    Handles multiline Java stack traces by inheriting `_last_timestamp` and `ERROR` severity
+    when following an `ERROR`/`FATAL` log line.
+    """
+    miner = template_miner or DrainTemplateMiner()
+    mine_id = miner.mine_id
+    sampler = _BucketLogSampler(
+        max_total_per_bucket=max_total_per_bucket,
+        max_info_per_bucket=max_info_per_bucket,
+    )
+
+    vol_map: dict[tuple[str, int], int] = defaultdict(int)
+    err_map: dict[tuple[str, int], int] = defaultdict(int)
+    warn_map: dict[tuple[str, int], int] = defaultdict(int)
+    tr_map: dict[tuple[str, int], int] = defaultdict(int)
+    tmpl_map: dict[tuple[str, int], Counter[int]] = defaultdict(Counter)
+    all_services: set[str] = set()
+    observed_minutes: set[int] = set()
+
+    app_dirs = sorted(p for p in hadoop_root.glob("application_*") if p.is_dir())
+    # In smoke mode, distribute line budget across multiple applications so smoke covers both roles
+    per_app_cap = max(100, max_lines // 6) if max_lines is not None else None
+
+    match_hadoop = HADOOP_RE.match
+    norm_sev = normalize_severity
+    global_line_num = 0
+    total_lines_read = 0
+
+    # Per-application completed session records (populated right after finishing each app dir)
+    raw_app_sessions: list[dict[str, Any]] = []
+
+    for app_dir in app_dirs:
+        if max_lines is not None and total_lines_read >= max_lines:
+            break
+        app_id = app_dir.name
+        app_lines_read = 0
+        app_events: list[tuple[float, int, str, int, int]] = []  # (ts_ep, cid, svc, sev_rank, line_num)
+
+        for container_path in sorted(app_dir.glob("container_*.log")):
+            if max_lines is not None and total_lines_read >= max_lines:
+                break
+            if per_app_cap is not None and app_lines_read >= per_app_cap:
+                break
+
+            svc, comp, ent_id = resolve_hadoop_context(container_path)
+            assert svc is not None and comp is not None
+            entity_id = ent_id or app_id
+            all_services.add(svc)
+
+            last_ts_ep: float | None = None
+            last_sev: str = "INFO"
+
+            with container_path.open("r", encoding="utf-8", errors="replace") as handle:
+                for raw_line in handle:
+                    if max_lines is not None and total_lines_read >= max_lines:
+                        break
+                    if per_app_cap is not None and app_lines_read >= per_app_cap:
+                        break
+                    stripped = raw_line.strip()
+                    if not stripped:
+                        continue
+
+                    m = match_hadoop(stripped)
+                    if m is not None:
+                        ts_ep = _parse_hadoop_timestamp(m.group("ts")).timestamp()
+                        sev = norm_sev(m.group("level"))
+                        message = m.group("message").strip()
+                        last_ts_ep = ts_ep
+                        last_sev = sev
+                    else:
+                        if last_ts_ep is None:
+                            continue
+                        ts_ep = last_ts_ep
+                        if last_sev in {"ERROR", "FATAL"}:
+                            sev = "ERROR"
+                        else:
+                            sev = infer_severity_from_message(stripped, default=last_sev)  # type: ignore[arg-type]
+                        message = stripped
+
+                    min_ep = (int(ts_ep) // 60) * 60
+                    sev_rank = SEV_RANK.get(sev, 3)
+                    cid = mine_id(message)
+                    bkey = (svc, min_ep)
+
+                    observed_minutes.add(min_ep)
+                    vol_map[bkey] += 1
+                    if sev_rank <= 1:
+                        err_map[bkey] += 1
+                    elif sev_rank == 2:
+                        warn_map[bkey] += 1
+                    if has_timeout_or_restart(message):
+                        tr_map[bkey] += 1
+                    tmpl_map[bkey][cid] += 1
+
+                    sampler.consider(
+                        bkey,
+                        sev_rank,
+                        ts_ep,
+                        (global_line_num, ts_ep, svc, comp, sev, cid, message, entity_id, None),
+                    )
+                    app_events.append((ts_ep, cid, svc, sev_rank, global_line_num))
+
+                    global_line_num += 1
+                    total_lines_read += 1
+                    app_lines_read += 1
+
+        if app_events:
+            app_events.sort(key=lambda item: item[0])
+            start_ep = app_events[0][0]
+            end_ep = app_events[-1][0]
+            dom_svc = Counter(ev[2] for ev in app_events).most_common(1)[0][0]
+            # Prioritize ERROR/WARN log lines for job session evidence
+            pri_events = sorted(app_events, key=lambda item: (item[3], item[0]))[:max_sample_ids]
+            raw_app_sessions.append(
+                {
+                    "entity_id": app_id,
+                    "start_ep": start_ep,
+                    "end_ep": end_ep,
+                    "service": dom_svc,
+                    "cids": [ev[1] for ev in app_events],
+                    "sample_lns": [ev[4] for ev in pri_events],
+                }
+            )
+
+    sampled_logs_df, sample_id_map = sampler.finalize(
+        case_id=case_id,
+        template_miner=miner,
+        max_sample_ids=max_sample_ids,
+    )
+    windows_df, minute_to_idx = _assemble_window_grid_from_stats(
+        vol_map=vol_map,
+        err_map=err_map,
+        warn_map=warn_map,
+        tr_map=tr_map,
+        tmpl_map=tmpl_map,
+        sample_id_map=sample_id_map,
+        all_services=all_services,
+        observed_minutes=observed_minutes,
+        max_dense_minutes=10_080,
+    )
+
+    if not raw_app_sessions:
+        sessions_df = pd.DataFrame(columns=SESSION_COLUMNS)
+    else:
+        cid_to_tid = {cid: miner.get_template_pair(cid)[0] for cid in miner._cluster_id_to_pair}
+        session_rows: list[dict[str, Any]] = []
+        for rec in raw_app_sessions:
+            start_min = (int(rec["start_ep"]) // 60) * 60
+            session_rows.append(
+                {
+                    "entity_id": rec["entity_id"],
+                    "start_time": pd.Timestamp(rec["start_ep"], unit="s", tz="UTC"),
+                    "end_time": pd.Timestamp(rec["end_ep"], unit="s", tz="UTC"),
+                    "window_index": minute_to_idx.get(start_min, 0),
+                    "service": rec["service"],
+                    "template_sequence": json.dumps([cid_to_tid.get(c, f"T{c:04d}") for c in rec["cids"]]),
+                    "duration_sec": round(rec["end_ep"] - rec["start_ep"], 3),
+                    "event_count": len(rec["cids"]),
+                    "sample_log_ids": json.dumps([_make_log_id(case_id, ln) for ln in rec["sample_lns"]]),
+                }
+            )
+        sessions_df = pd.DataFrame(session_rows, columns=SESSION_COLUMNS).sort_values(
+            ["window_index", "start_time"]
+        ).reset_index(drop=True)
+
+    return windows_df, sampled_logs_df, sessions_df

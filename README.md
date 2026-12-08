@@ -8,7 +8,7 @@
 
 ```mermaid
 flowchart LR
-    RAW["Logs / Metrics / Traces\n(AIOpsArena, LogHub OpenStack/HDFS/BGL,\n5 Scenarios, Custom Uploads)"] --> A1
+    RAW["Logs / Metrics / Traces\n(AIOpsArena Single+Complex, LogHub\nOpenStack/HDFS_v1/Hadoop/BGL, 5 Scenarios)"] --> A1
     A1["Agent 1: ParserAgent\nDrain3 Templates + Dense (svc, 1m) Grid\n+ Entity Sessions + SQLite WAL"] --> A2
     A2["Agent 2: AnomalyAgent\nCh1: Past-Only MAD + Silence\nCh2: Excess IF + Benign-Burst Gate\nCh3: Order-1 Markov Sequence"]
     A2 -- "Nominal / Benign" --> FAST["Fast Nominal Path\n(Skips RCA/ML; RB-BENIGN)"]
@@ -22,7 +22,7 @@ flowchart LR
 
 - **Orchestrator:** Real conditional `langgraph.graph.StateGraph` (`backend/agents/graph.py`) with automatic sequential fallback.
 - **Zero Cloud API Fragility:** Uses **Local Ollama** (`qwen2.5:3b`, `3s` timeout) when available, degrading instantaneously (`<5 ms`) to a deterministic grounded Offline Synthesizer when `AIR_GAP_MODE=true` or Ollama is stopped.
-- **Zero Label Leakage:** Raw ground-truth files (`groundtruth.json`, `anomaly_labels.txt`) are read exclusively inside `backend/ml/splits.py` and `backend/ml/evaluate.py` — never in feature builders or runtime inference.
+- **Zero Label Leakage:** Raw ground-truth files (`groundtruth.json`, `anomaly_labels.txt`, `anomaly_label.csv`, `abnormal_label.txt`, and BGL's leading alert column) are read exclusively inside `backend/ml/splits.py` and `backend/ml/evaluate.py` — never in parsers, feature builders, or runtime inference.
 
 ---
 
@@ -80,25 +80,34 @@ docker compose -f docker/docker-compose.v2.yml up --build
 
 Real held-out evaluations and controlled scenario ablations are reported in strictly separated tables with zero artificial metric clamping.
 
-### Table 1 — Real Held-Out Benchmarks (Zero Test/Scenario Leakage)
-| Dataset Holdout | Method | Precision | Recall | F1 | FPR | AUROC | Notes / RCA |
-| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
-| **AIOpsArena Case-1 Test** (`w=451..560`, `frontend` packet loss) | Static 3σ Baseline | 9.1% | 100.0% | 16.7% | 100.0% | 0.405 | 100/100 false-alarm windows |
-| **AIOpsArena Case-1 Test** | **LogPulse Agent 2 Anomaly** | **41.7%** | **100.0%** | **58.8%** | **14.0%** | **0.968** | 86% FPR reduction; `frontend` in affected graph |
-| **AIOpsArena Case-1 Test** | **LogPulse Real LightGBM (`H=15m`)** | **24.2%** | **60.0%** | **34.5%** | **4.9%** | **0.922** | Trained strictly on real train split |
-| **AIOpsArena Case-2 Test** (`w=121..359`, `currencyservice` pod-failure) | Static 3σ Baseline | 5.9% | 100.0% | 11.1% | 100.0% | 0.500 | 225/225 false-alarm windows |
-| **AIOpsArena Case-2 Test** | **LogPulse Agent 2 + RCA** | **12.5%** | **14.3%** | **13.3%** | **6.2%** | 0.502 | 94% FPR reduction; **RCA Top-1 Hit (`currencyservice`)** |
-| **LogHub OpenStack Abnormal** (`198` VMs, `4` anomalies) | Static 3σ Baseline | 0.0% | 0.0% | 0.0% | 0.0% | — | **0 / 4** anomalous VMs detected |
-| **LogHub OpenStack Abnormal** | **LogPulse Ch3 Markov + Lifecycle** | **57.1%** | **100.0%** | **72.7%** | **1.6%** | **0.996** | **4 / 4** anomalous VMs detected |
+### Table 1 — Real Held-Out Benchmarks Across 5 Real Domains / 8 Holdouts (Zero Test/Scenario Leakage)
+| Dataset Holdout | Eval Unit / Size | Method | Precision | Recall | F1 | FPR | AUROC | Notes / RCA |
+| :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| **AIOpsArena Single Case-1 Test** | 41 wins (10 fault) | Static 3σ Baseline | 24.4% | 100.0% | 39.2% | 100.0% | 0.416 | 31/31 clean windows false-alarmed |
+| **AIOpsArena Single Case-1 Test** | 41 wins | **LogPulse Agent 2 + RCA** | **50.0%** | **80.0%** | **61.5%** | **25.8%** | **0.852** | **RCA Top-1 1/1 (`frontend`)**; Real LGBM AUROC `0.812` |
+| **AIOpsArena Single Case-2 Test** | 211 wins (14 fault) | Static 3σ Baseline | 6.6% | 100.0% | 12.4% | 100.0% | 0.500 | 197/197 clean windows false-alarmed |
+| **AIOpsArena Single Case-2 Test** | 1,899 svc-wins | **LogPulse Real LightGBM (`H=15m`)** | **21.7%** | **89.7%** | **34.9%** | **5.0%** | **0.989** | PR-AUC `0.813`; **RCA Top-1 1/1 (`currencyservice`)** |
+| **AIOpsArena Complex Case-1 Test** | 509 wins (36 fault) | Static 3σ Baseline | 7.1% | 100.0% | 13.2% | 100.0% | 0.500 | 473/473 clean windows false-alarmed |
+| **AIOpsArena Complex Case-1 Test** | 509 wins | **LogPulse Agent 2 + RCA** | **100.0%** | 22.2% | **36.4%** | **0.0%** | **0.749** | Svc-H15m AUROC `0.870`; **RCA Top-1 3/3 (`frontend`×2, `checkoutservice`)** |
+| **AIOpsArena Complex Case-2 Test** | 131 wins (20 fault) | Static 3σ Baseline | 15.4% | 100.0% | 26.7% | 99.1% | 0.505 | 110/111 clean windows false-alarmed |
+| **AIOpsArena Complex Case-2 Test** | 131 wins | **LogPulse Agent 2 + RCA** | **83.3%** | **100.0%** | **90.9%** | **3.6%** | **0.985** | Real LGBM AUROC `0.970`; **RCA Top-1 2/2 (`frontend`×2)** |
+| **LogHub BGL Full Test (25%)** | 6,870 wins / 68.7k rows | Static 3σ Baseline | 37.7% | 98.0% | 54.5% | 10.1% | 0.960 | Raw `FATAL` spikes match static threshold directly |
+| **LogHub BGL Full Test (25%)** | 68,700 svc-wins | **LogPulse Real LightGBM (`H=15m`)** | 9.1% | 69.2% | 16.0% | **9.6%** | **0.913** | Window H15m Recall `90.2%`, PR-AUC `0.476`; Agent 2 AUROC `0.909` |
+| **LogHub HDFS_v1 Test (40%)** | **229,707** `blk_*` blocks | Static 3σ Baseline | 3.9% | 4.4% | 4.1% | 2.8% | — | 251 / 5,673 anomalous blocks detected |
+| **LogHub HDFS_v1 Test (40%)** | **229,707** `blk_*` blocks | **LogPulse Ch3 Markov Entity** | **58.1%** | **62.7%** | **60.3%** | **1.2%** | **0.984** | **3,557 / 5,673** anomalous blocks; PR-AUC `0.694` |
+| **LogHub Hadoop Test** *(small-N)* | **48** MapReduce apps | Static 3σ Baseline | 84.6% | 25.0% | 38.6% | 50.0% | — | 11 / 44 anomalous jobs detected |
+| **LogHub Hadoop Test** *(small-N)* | **48** MapReduce apps | **LogPulse Ch3 Markov Entity** | **96.8%** | **68.2%** | **80.0%** | **25.0%** | **0.892** | **30 / 44** anomalous jobs; PR-AUC `0.989` |
+| **LogHub OpenStack Abnormal** | **198** VM sessions | Static 3σ Baseline | 0.0% | 0.0% | 0.0% | 0.0% | — | 0 / 4 anomalous VMs detected |
+| **LogHub OpenStack Abnormal** | **198** VM sessions | **LogPulse Ch3 Markov + Lifecycle** | **57.1%** | **100.0%** | **72.7%** | **1.6%** | **0.996** | **4 / 4** anomalous VMs detected |
 
-> **Transparent Split Caveats:** `openstack_abnormal.log` (`2017-05-14`) predates `openstack_normal1/2` (`2017-05-16..17`) and lacks CPU/RAM telemetry (`100% NaN`); it is evaluated honestly as a cross-day out-of-distribution VM entity holdout. AIOpsArena Case-2 Fault 1 targets external `redis-cart-0` (observed via direct client `cartservice`).
+> **Transparent Split Caveats:** `openstack_abnormal.log` (`2017-05-14`) predates `openstack_normal1/2` (`2017-05-16..17`) and lacks CPU/RAM telemetry (`100% NaN`); evaluated honestly as a cross-day out-of-distribution VM entity holdout. `Hadoop` has 55 total MapReduce apps (11 Normal across WordCount/PageRank, 44 Anomalous); 7 Normal apps fit the unsupervised Markov baseline and 4 Normal + 44 Anomalous are held out in test. AIOpsArena external `redis` pod failures are mapped to direct client `cartservice` in train.
 
 ### Table 2 — 5-Scenario Controlled Ablation (Leave-One-Scenario-Out)
 | Method | Precision | Recall | F1 | Benign-Spike FPR | Avg Lead-Time | RCA Top-1 | Window Latency (`p50 / p95`) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | Static 3-Sigma Threshold Baseline | 95.7% | 55.0% | 69.8% | 20.0% | 4.5 min | — | — |
 | Uncorrelated IsolationForest (No Benign Gate) | 95.8% | 86.3% | 90.8% | 20.0% | 13.3 min | — | — |
-| **LogPulse 5-Agent Pipeline (LOSO LightGBM)** | **88.4%** | **95.0%** | **91.6%** | **0.0%** | **14.0 min** | **100.0% (4/4)** | **3.88 ms / 4.71 ms** |
+| **LogPulse 5-Agent Pipeline (LOSO LightGBM)** | **88.4%** | **95.0%** | **91.6%** | **0.0%** | **14.0 min** | **100.0% (4/4)** | **6.93 ms / 10.58 ms** |
 
 ---
 
@@ -120,8 +129,8 @@ Real held-out evaluations and controlled scenario ablations are reported in stri
 
 ## Attributions & Licenses
 
-- **LogHub Benchmark Datasets (OpenStack, HDFS, BGL):** Jieming Zhu, Shilin He, Pinjia He, Jinyang Liu, Michael R. Lyu, *"Loghub: A Large Collection of System Log Datasets for AI-driven Log Analytics"*, IEEE ISSRE 2023.
-- **AIOpsArena Microservice Telemetry (Case-1, Case-2):** Public multimodal microservice logs, cAdvisor/Istio metrics, and distributed traces benchmark.
+- **LogHub Benchmark Datasets (OpenStack, HDFS_v1, Hadoop, BGL):** Jieming Zhu, Shilin He, Pinjia He, Jinyang Liu, Michael R. Lyu, *"Loghub: A Large Collection of System Log Datasets for AI-driven Log Analytics"*, IEEE ISSRE 2023.
+- **AIOpsArena Microservice Telemetry (`single/Case-1`, `single/Case-2`, `complex/Case-1`, `complex/Case-2`):** Public multimodal microservice logs, cAdvisor/Istio metrics, and distributed traces benchmark covering single-fault and compound multi-fault scenarios.
 - **Open-Source Frameworks & Libraries:**
   - **Drain3** (Apache-2.0) — streaming log template mining
   - **LightGBM** (MIT) — gradient boosted trees & native exact TreeSHAP (`pred_contrib=True`)

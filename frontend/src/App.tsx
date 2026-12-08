@@ -14,10 +14,22 @@ function defaultWindowForCase(c: CaseSummary): number {
   if (c.failure_window_index !== null) {
     return Math.min(c.failure_window_index, maxW);
   }
-  if (c.case_id === "scenario_benign_batch_burst") return Math.min(16, maxW);
-  if (c.case_id === "aiops_case1") return Math.min(543, maxW);
-  if (c.case_id === "aiops_case2") return Math.min(172, maxW);
-  if (c.case_id === "openstack_abnormal") return Math.min(88, maxW);
+  const defaults: Record<string, number> = {
+    scenario_benign_batch_burst: 16,
+    aiops_single_case1: 543,
+    aiops_single_case2: 172,
+    aiops_complex_case1: 1613,
+    aiops_complex_case2: 613,
+    aiops_case1: 543,
+    aiops_case2: 172,
+    openstack_abnormal: 88,
+    bgl_full: 22523,
+    hdfs_v1: 2187,
+    hadoop_jobs: 2900,
+  };
+  if (c.case_id in defaults) {
+    return Math.min(defaults[c.case_id], maxW);
+  }
   return maxW;
 }
 

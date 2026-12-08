@@ -167,7 +167,7 @@ def estimate_damped_holt_ttf(
 
 def build_predictor_feature_frame(
     windows_df: pd.DataFrame,
-    findings: list[AnomalyFinding],
+    findings: list[AnomalyFinding] | pd.DataFrame,
     correlation_agent: CorrelationAgent | None = None,
     service_edges: list[dict[str, Any]] | None = None,
 ) -> pd.DataFrame:
@@ -192,41 +192,73 @@ def build_predictor_feature_frame(
     df["heartbeat_missing"] = df["heartbeat_missing"].astype(float)
     df["consecutive_silent_mins"] = df["consecutive_silent_mins"].astype(float)
 
-    finding_map: dict[tuple[int, str], AnomalyFinding] = {
-        (f.window_index, f.service): f for f in findings
-    }
-    upstream_map = corr.compute_upstream_context(df, findings, service_edges=service_edges)
-
-    anom_scores: list[float] = []
-    ch1_scores: list[float] = []
-    ch2_scores: list[float] = []
-    ch3_scores: list[float] = []
-    up_scores: list[float] = []
-    nb_counts: list[float] = []
-
-    for r in df[["window_index", "service"]].itertuples(index=False):
-        key = (int(r.window_index), str(r.service))
-        f = finding_map.get(key)
-        if f is not None:
-            anom_scores.append(float(f.anomaly_score))
-            ch1_scores.append(float(f.channel_scores.get("ch1_metric_silence", 0.0)))
-            ch2_scores.append(float(f.channel_scores.get("ch2_iforest", 0.0)))
-            ch3_scores.append(float(f.channel_scores.get("ch3_markov_sequence", 0.0)))
+    if isinstance(findings, pd.DataFrame):
+        f_cols = [
+            c
+            for c in ["window_index", "service", "anomaly_score", "ch1_metric_score", "ch2_iforest_score", "ch3_sequence_score"]
+            if c in findings.columns
+        ]
+        df = df.merge(findings[f_cols].drop_duplicates(subset=["window_index", "service"]), on=["window_index", "service"], how="left")
+        for c in ("anomaly_score", "ch1_metric_score", "ch2_iforest_score", "ch3_sequence_score"):
+            df[c] = df[c].fillna(0.0) if c in df.columns else 0.0
+        # Fast peer/upstream context when no trace edges (e.g., BGL/HDFS/Hadoop batch tables)
+        if not service_edges:
+            df["max_upstream_anomaly"] = 0.0
+            df["affected_neighbor_count"] = 0.0
         else:
-            anom_scores.append(0.0)
-            ch1_scores.append(0.0)
-            ch2_scores.append(0.0)
-            ch3_scores.append(0.0)
-        up_s, nb_c = upstream_map.get(key, (0.0, 0))
-        up_scores.append(float(up_s))
-        nb_counts.append(float(nb_c))
+            # Compute upstream max score from service_edges directly via vectorized join
+            edge_df = pd.DataFrame(service_edges)[["source_service", "target_service"]].drop_duplicates()
+            if not edge_df.empty:
+                src_scores = df[["window_index", "service", "anomaly_score"]].rename(
+                    columns={"service": "source_service", "anomaly_score": "_src_score"}
+                )
+                joined = edge_df.merge(src_scores, on="source_service", how="inner")
+                up_agg = joined.groupby(["window_index", "target_service"], as_index=False).agg(
+                    max_upstream_anomaly=("_src_score", "max"),
+                    affected_neighbor_count=("_src_score", lambda s: float((s >= 0.45).sum())),
+                ).rename(columns={"target_service": "service"})
+                df = df.merge(up_agg, on=["window_index", "service"], how="left")
+                df["max_upstream_anomaly"] = df["max_upstream_anomaly"].fillna(0.0)
+                df["affected_neighbor_count"] = df["affected_neighbor_count"].fillna(0.0)
+            else:
+                df["max_upstream_anomaly"] = 0.0
+                df["affected_neighbor_count"] = 0.0
+    else:
+        finding_map: dict[tuple[int, str], AnomalyFinding] = {
+            (f.window_index, f.service): f for f in findings
+        }
+        upstream_map = corr.compute_upstream_context(df, findings, service_edges=service_edges)
 
-    df["anomaly_score"] = anom_scores
-    df["ch1_metric_score"] = ch1_scores
-    df["ch2_iforest_score"] = ch2_scores
-    df["ch3_sequence_score"] = ch3_scores
-    df["max_upstream_anomaly"] = up_scores
-    df["affected_neighbor_count"] = nb_counts
+        anom_scores: list[float] = []
+        ch1_scores: list[float] = []
+        ch2_scores: list[float] = []
+        ch3_scores: list[float] = []
+        up_scores: list[float] = []
+        nb_counts: list[float] = []
+
+        for r in df[["window_index", "service"]].itertuples(index=False):
+            key = (int(r.window_index), str(r.service))
+            f = finding_map.get(key)
+            if f is not None:
+                anom_scores.append(float(f.anomaly_score))
+                ch1_scores.append(float(f.channel_scores.get("ch1_metric_score", f.channel_scores.get("ch1_metric_silence", 0.0))))
+                ch2_scores.append(float(f.channel_scores.get("ch2_iforest", 0.0)))
+                ch3_scores.append(float(f.channel_scores.get("ch3_markov_sequence", 0.0)))
+            else:
+                anom_scores.append(0.0)
+                ch1_scores.append(0.0)
+                ch2_scores.append(0.0)
+                ch3_scores.append(0.0)
+            up_s, nb_c = upstream_map.get(key, (0.0, 0))
+            up_scores.append(float(up_s))
+            nb_counts.append(float(nb_c))
+
+        df["anomaly_score"] = anom_scores
+        df["ch1_metric_score"] = ch1_scores
+        df["ch2_iforest_score"] = ch2_scores
+        df["ch3_sequence_score"] = ch3_scores
+        df["max_upstream_anomaly"] = up_scores
+        df["affected_neighbor_count"] = nb_counts
 
     for col in FEATURE_NAMES:
         if col not in df.columns:
@@ -263,7 +295,12 @@ class PredictorAgent:
         self.model_variant: str = "lightgbm"
         self.checksum_verified: bool = True
 
-    def fit(self, X: pd.DataFrame, y: pd.Series | np.ndarray) -> "PredictorAgent":
+    def fit(
+        self,
+        X: pd.DataFrame,
+        y: pd.Series | np.ndarray,
+        sample_weight: np.ndarray | None = None,
+    ) -> "PredictorAgent":
         """Train LightGBM failure predictor on unified causal features (native NaN handling)."""
         y_arr = np.asarray(y, dtype=int)
         if len(y_arr) < 10 or len(np.unique(y_arr)) < 2:
@@ -273,7 +310,10 @@ class PredictorAgent:
             return self
 
         X_aligned = X[self.feature_names].astype(float)
-        self.model.fit(X_aligned, y_arr)
+        if sample_weight is not None:
+            self.model.fit(X_aligned, y_arr, sample_weight=np.asarray(sample_weight, dtype=float))
+        else:
+            self.model.fit(X_aligned, y_arr)
         self.is_fitted = True
         self.model_variant = "lightgbm"
         return self

@@ -1,10 +1,18 @@
 """Unified CLI Evaluator generating `data/processed/v2/eval_unified.json`.
 
 Produces TWO strictly separated benchmark tables (zero artificial clamping or metric inflation):
-1. Real Held-Out Benchmarks: AIOpsArena Case-1 test, AIOpsArena Case-2 test, OpenStack abnormal
-   (with explicit OpenStack source-date and Case-2 Redis caveats).
-2. 5-Scenario Controlled Ablation: Static 3-Sigma Threshold vs. Uncorrelated IsolationForest
-   vs. LogPulse 5-Agent Pipeline (using Leave-One-Scenario-Out LightGBM to prevent in-sample bias).
+1. Table 1 — Real Held-Out Benchmarks across ALL 8 real holdouts (5 real domains):
+   - `aiops_single_case1_test`
+   - `aiops_single_case2_test`
+   - `aiops_complex_case1_test`
+   - `aiops_complex_case2_test`
+   - `bgl_full_test`
+   - `hdfs_v1_test` (block entity-level Precision, Recall, F1, FPR, AUROC + window-level)
+   - `hadoop_jobs_test` (application entity-level detection with small-N caveat)
+   - `openstack_abnormal` (VM entity-level detection with cross-day date caveat)
+2. Table 2 — 5-Scenario Controlled Ablation:
+   Static 3-Sigma Threshold vs. Uncorrelated IsolationForest vs. LogPulse 5-Agent Pipeline
+   (Leave-One-Scenario-Out LightGBM to prevent in-sample bias).
 
 Usage:
     python -m backend.ml.evaluate --smoke
@@ -14,7 +22,6 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import json
 import logging
 import time
 from datetime import datetime, timezone
@@ -38,6 +45,17 @@ from backend.ingest.store import LogPulseStore
 from backend.schemas import UnifiedEvalReport
 
 logger = logging.getLogger("backend.ml.evaluate")
+
+ALL_MODEL_ARTIFACTS = (
+    "anomaly_aiops.joblib",
+    "anomaly_openstack.joblib",
+    "anomaly_bgl.joblib",
+    "anomaly_hdfs.joblib",
+    "anomaly_hadoop.joblib",
+    "anomaly_scenarios.joblib",
+    "predictor_real_lgbm.joblib",
+    "predictor_lgbm.joblib",
+)
 
 
 def _binary_metrics(y_true: np.ndarray, y_pred: np.ndarray, y_prob: np.ndarray | None = None) -> dict[str, Any]:
@@ -76,7 +94,6 @@ def _compute_lead_time(
     pre_alerts = [w for w in alert_windows if fault_start_window - max_lookback <= w <= fault_start_window]
     if pre_alerts:
         return float(fault_start_window - min(pre_alerts))
-    # Detected during fault window itself -> 0 min lead-time
     during = [w for w in alert_windows if fault_start_window < w <= fault_start_window + 15]
     if during:
         return 0.0
@@ -114,15 +131,14 @@ def _evaluate_aiops_case(
     wdf = pd.read_parquet(wp)
     ldf = pd.read_parquet(lp)
     if smoke:
-        wdf = wdf.head(100).copy()
+        wdf = wdf.head(120).copy()
 
     edges = _load_edges(store, case_id, base_dir)
     # Score full case causally (strictly past-only rolling stats), then slice strictly to `split == "test"`
     findings = aiops_agent.score_windows(wdf)
-    base_findings = StaticZScoreBaseline().score_dataframe(wdf)
+    base_df = StaticZScoreBaseline().score_dataframe_fast(wdf).rename(columns={"baseline_triggered": "base_pred"})
     feat_df = build_predictor_feature_frame(wdf, findings, correlation_agent=corr_agent, service_edges=edges)
-    probs = pred_real.predict_proba_frame(feat_df)
-    feat_df["pred_prob"] = probs
+    feat_df["pred_prob"] = pred_real.predict_proba_frame(feat_df)
 
     anom_df = pd.DataFrame(
         [
@@ -133,17 +149,6 @@ def _evaluate_aiops_case(
                 "anom_score": float(f.anomaly_score),
             }
             for f in findings
-        ]
-    )
-    base_df = pd.DataFrame(
-        [
-            {
-                "window_index": f.window_index,
-                "service": f.service,
-                "base_pred": int(f.baseline_triggered),
-                "base_score": float(f.anomaly_score),
-            }
-            for f in base_findings
         ]
     )
 
@@ -157,7 +162,6 @@ def _evaluate_aiops_case(
     if eval_df.empty:
         return {"case_id": case_id, "status": "empty_test_split"}
 
-    # Window-level case aggregation (did any service raise an alert during a true fault window?)
     win_agg = eval_df.groupby("window_index", as_index=False).agg(
         y_fault=("is_system_fault_active", "max"),
         y_horizon=("y_system_horizon_15m", "max"),
@@ -169,22 +173,48 @@ def _evaluate_aiops_case(
     )
     win_agg["pred_flag"] = (win_agg["pred_prob"] >= 0.40).astype(int)
 
-    # Identify held-out fault start window and true root service (if present in test split)
-    fault_rows = eval_df[eval_df["is_fault_active"] == 1]
+    # Identify held-out fault episodes in test split for lead-time & RCA evaluation
+    fault_rows = eval_df[eval_df["is_fault_active"] == 1].sort_values("window_index")
     fault_start = int(fault_rows["window_index"].min()) if not fault_rows.empty else None
     true_root = str(fault_rows["service"].iloc[0]) if not fault_rows.empty else None
 
-    # Evaluate RCA at peak fault window (or middle of fault window)
     rca_info: dict[str, Any] = {"true_root_service": true_root, "predicted_root_service": None, "top1_hit": None}
     if fault_start is not None:
-        fault_end = int(fault_rows["window_index"].max())
-        eval_w = min(fault_end, fault_start + 3)
-        corr = corr_agent.correlate(wdf, findings, current_window_index=eval_w, service_edges=edges)
-        rca_info["evaluated_window"] = eval_w
-        rca_info["predicted_root_service"] = corr.root_cause_service
-        rca_info["affected_services"] = corr.affected_services
-        rca_info["top1_hit"] = (corr.root_cause_service == true_root) if true_root else None
-        rca_info["in_affected"] = (true_root in corr.affected_services) if true_root else None
+        # Group distinct test fault episodes separated by >10 windows
+        ep_rows: list[tuple[int, int, str]] = []
+        cur_s = cur_e = int(fault_rows["window_index"].iloc[0])
+        cur_svc = str(fault_rows["service"].iloc[0])
+        for r in fault_rows.itertuples(index=False):
+            wi = int(r.window_index)
+            if wi <= cur_e + 10:
+                cur_e = max(cur_e, wi)
+            else:
+                ep_rows.append((cur_s, cur_e, cur_svc))
+                cur_s = cur_e = wi
+                cur_svc = str(r.service)
+        ep_rows.append((cur_s, cur_e, cur_svc))
+
+        ep_results: list[dict[str, Any]] = []
+        for s_w, e_w, r_svc in ep_rows:
+            eval_w = min(e_w, s_w + 3)
+            corr = corr_agent.correlate(wdf, findings, current_window_index=eval_w, service_edges=edges)
+            ep_results.append(
+                {
+                    "evaluated_window": eval_w,
+                    "true_root_service": r_svc,
+                    "predicted_root_service": corr.root_cause_service,
+                    "affected_services": corr.affected_services,
+                    "top1_hit": corr.root_cause_service == r_svc,
+                    "in_affected": r_svc in corr.affected_services,
+                }
+            )
+        first = ep_results[0]
+        rca_info = {
+            **first,
+            "episodes_evaluated": len(ep_results),
+            "episodes_top1_hits": sum(1 for e in ep_results if e["top1_hit"]),
+            "episodes_in_affected": sum(1 for e in ep_results if e["in_affected"]),
+        }
 
     return {
         "case_id": case_id,
@@ -215,6 +245,217 @@ def _evaluate_aiops_case(
     }
 
 
+def _evaluate_bgl(
+    base_dir: Path,
+    bgl_agent: AnomalyAgent,
+    pred_real: PredictorAgent,
+    corr_agent: CorrelationAgent,
+    smoke: bool,
+) -> dict[str, Any]:
+    wp = base_dir / "bgl_full" / "telemetry_windows.parquet"
+    lp = base_dir / "splits" / "bgl_full_labels.parquet"
+    if not wp.exists() or not lp.exists():
+        return {"case_id": "bgl_full", "status": "missing_artifacts"}
+
+    wdf = pd.read_parquet(wp)
+    ldf = pd.read_parquet(lp)
+    if smoke:
+        wdf = wdf.head(200).copy()
+
+    # Strictly causal vectorized scoring across full timeline, then slice to chronological held-out test (final 25%)
+    anom_df = bgl_agent.score_windows_frame(wdf).rename(
+        columns={"is_anomalous": "anom_pred", "anomaly_score": "anom_score"}
+    )
+    base_df = StaticZScoreBaseline().score_dataframe_fast(wdf).rename(columns={"baseline_triggered": "base_pred"})
+    feat_df = build_predictor_feature_frame(
+        wdf,
+        anom_df.rename(columns={"anom_score": "anomaly_score"}),
+        correlation_agent=corr_agent,
+    )
+    feat_df["pred_prob"] = pred_real.predict_proba_frame(feat_df)
+
+    eval_df = (
+        ldf[ldf["split"] == "test"]
+        .merge(anom_df[["window_index", "service", "anom_pred", "anom_score"]], on=["window_index", "service"], how="inner")
+        .merge(base_df, on=["window_index", "service"], how="inner")
+        .merge(feat_df[["window_index", "service", "pred_prob"]], on=["window_index", "service"], how="inner")
+    )
+    if eval_df.empty:
+        return {"case_id": "bgl_full", "status": "empty_test_split"}
+
+    win_agg = eval_df.groupby("window_index", as_index=False).agg(
+        y_fault=("is_system_fault_active", "max"),
+        y_horizon=("y_system_horizon_15m", "max"),
+        base_pred=("base_pred", "max"),
+        base_score=("base_score", "max"),
+        anom_pred=("anom_pred", "max"),
+        anom_score=("anom_score", "max"),
+        pred_prob=("pred_prob", "max"),
+    )
+
+    return {
+        "case_id": "bgl_full",
+        "split": "test_chronological_purged_25pct",
+        "test_windows": int(len(win_agg)),
+        "test_service_rows": int(len(eval_df)),
+        "fault_windows_in_test": int(win_agg["y_fault"].sum()),
+        "baseline_3sigma_window": _binary_metrics(win_agg["y_fault"], win_agg["base_pred"], win_agg["base_score"]),
+        "logpulse_anomaly_window": _binary_metrics(win_agg["y_fault"], win_agg["anom_pred"], win_agg["anom_score"]),
+        "logpulse_predictor_lgbm_h15m": _binary_metrics(
+            eval_df["y_horizon_15m"], (eval_df["pred_prob"] >= 0.40).astype(int), eval_df["pred_prob"]
+        ),
+        "logpulse_predictor_lgbm_window_h15m": _binary_metrics(
+            win_agg["y_horizon"], (win_agg["pred_prob"] >= 0.40).astype(int), win_agg["pred_prob"]
+        ),
+    }
+
+
+def _evaluate_hdfs(
+    base_dir: Path,
+    hdfs_agent: AnomalyAgent,
+    pred_real: PredictorAgent,
+    corr_agent: CorrelationAgent,
+    smoke: bool,
+) -> dict[str, Any]:
+    wp = base_dir / "hdfs_v1" / "telemetry_windows.parquet"
+    ep = base_dir / "hdfs_v1" / "entity_sessions.parquet"
+    wlp = base_dir / "splits" / "hdfs_v1_window_labels.parquet"
+    elp = base_dir / "splits" / "hdfs_v1_entity_labels.parquet"
+    if not wp.exists() or not ep.exists() or not elp.exists():
+        return {"case_id": "hdfs_v1", "status": "missing_artifacts"}
+
+    wdf = pd.read_parquet(wp)
+    edf = pd.read_parquet(ep)
+    elbl = pd.read_parquet(elp)
+    test_elbl = elbl[elbl["split"] == "test"].copy()
+    test_ids = set(test_elbl["entity_id"].astype(str).tolist())
+    test_edf = edf[edf["entity_id"].astype(str).isin(test_ids)].copy()
+
+    if test_edf.empty:
+        return {"case_id": "hdfs_v1", "status": "empty_test_split"}
+
+    # Entity-level block detection via Channel 3 Order-1 Markov scorer (trained strictly on clean Normal train blocks)
+    scored_ent = hdfs_agent.score_entity_sessions(test_edf)
+    merged_ent = test_elbl.merge(
+        scored_ent[["entity_id", "sequence_raw_score", "anomaly_score", "is_anomalous"]],
+        on="entity_id",
+        how="inner",
+    )
+
+    # Static 3-sigma baseline mapped onto block start windows
+    base_df = StaticZScoreBaseline().score_dataframe_fast(wdf)
+    base_trig_set = set(
+        zip(
+            base_df.loc[base_df["baseline_triggered"] == 1, "service"].astype(str),
+            base_df.loc[base_df["baseline_triggered"] == 1, "window_index"].astype(int),
+        )
+    )
+    base_ent_pred = np.array(
+        [
+            1 if (str(s), int(w)) in base_trig_set else 0
+            for s, w in zip(merged_ent["service"].tolist(), merged_ent["window_index"].tolist())
+        ],
+        dtype=int,
+    )
+
+    y_true = merged_ent["is_anomaly"].astype(int).to_numpy()
+    y_pred = merged_ent["is_anomalous"].astype(int).to_numpy()
+    y_prob = merged_ent["anomaly_score"].astype(float).to_numpy()
+
+    out: dict[str, Any] = {
+        "case_id": "hdfs_v1",
+        "evaluation_unit": "hdfs_block_entity_session",
+        "split": "test_chronological_purged_40pct",
+        "total_test_entities": int(len(merged_ent)),
+        "true_anomalous_entities": int(y_true.sum()),
+        "detected_anomalous_entities": int(((y_true == 1) & (y_pred == 1)).sum()),
+        "baseline_3sigma_entity": _binary_metrics(y_true, base_ent_pred),
+        "logpulse_ch3_markov_entity": _binary_metrics(y_true, y_pred, y_prob),
+    }
+
+    # Optional window-level Real LightGBM horizon metrics on held-out 40% HDFS windows
+    if wlp.exists():
+        wlbl = pd.read_parquet(wlp)
+        anom_df = hdfs_agent.score_windows_frame(wdf)
+        feat_df = build_predictor_feature_frame(wdf, anom_df, correlation_agent=corr_agent)
+        feat_df["pred_prob"] = pred_real.predict_proba_frame(feat_df)
+        eval_w = wlbl[wlbl["split"] == "test"].merge(
+            feat_df[["window_index", "service", "pred_prob"]],
+            on=["window_index", "service"],
+            how="inner",
+        )
+        if not eval_w.empty:
+            out["logpulse_predictor_lgbm_h15m"] = _binary_metrics(
+                eval_w["y_horizon_15m"], (eval_w["pred_prob"] >= 0.40).astype(int), eval_w["pred_prob"]
+            )
+
+    return out
+
+
+def _evaluate_hadoop(
+    base_dir: Path,
+    had_agent: AnomalyAgent,
+    smoke: bool,
+) -> dict[str, Any]:
+    wp = base_dir / "hadoop_jobs" / "telemetry_windows.parquet"
+    ep = base_dir / "hadoop_jobs" / "entity_sessions.parquet"
+    elp = base_dir / "splits" / "hadoop_entity_labels.parquet"
+    if not wp.exists() or not ep.exists() or not elp.exists():
+        return {"case_id": "hadoop_jobs", "status": "missing_artifacts"}
+
+    wdf = pd.read_parquet(wp)
+    edf = pd.read_parquet(ep)
+    elbl = pd.read_parquet(elp)
+    test_elbl = elbl[elbl["split"] == "test"].copy()
+    test_ids = set(test_elbl["entity_id"].astype(str).tolist())
+    test_edf = edf[edf["entity_id"].astype(str).isin(test_ids)].copy()
+
+    if test_edf.empty:
+        return {"case_id": "hadoop_jobs", "status": "empty_test_split"}
+
+    scored_ent = had_agent.score_entity_sessions(test_edf)
+    merged_ent = test_elbl.merge(
+        scored_ent[["entity_id", "sequence_raw_score", "anomaly_score", "is_anomalous"]],
+        on="entity_id",
+        how="inner",
+    )
+
+    # Static 3-sigma baseline mapped to job start windows
+    base_df = StaticZScoreBaseline().score_dataframe_fast(wdf)
+    base_trig_set = set(
+        zip(
+            base_df.loc[base_df["baseline_triggered"] == 1, "service"].astype(str),
+            base_df.loc[base_df["baseline_triggered"] == 1, "window_index"].astype(int),
+        )
+    )
+    base_ent_pred = np.array(
+        [
+            1 if (str(s), int(w)) in base_trig_set else 0
+            for s, w in zip(merged_ent["service"].tolist(), merged_ent["window_index"].tolist())
+        ],
+        dtype=int,
+    )
+
+    y_true = merged_ent["is_anomaly"].astype(int).to_numpy()
+    y_pred = merged_ent["is_anomalous"].astype(int).to_numpy()
+    y_prob = merged_ent["anomaly_score"].astype(float).to_numpy()
+
+    return {
+        "case_id": "hadoop_jobs",
+        "evaluation_unit": "mapreduce_application_entity_session",
+        "split": "stratified_small_n_holdout",
+        "total_test_entities": int(len(merged_ent)),
+        "true_anomalous_entities": int(y_true.sum()),
+        "detected_anomalous_entities": int(((y_true == 1) & (y_pred == 1)).sum()),
+        "baseline_3sigma_entity": _binary_metrics(y_true, base_ent_pred),
+        "logpulse_ch3_markov_entity": _binary_metrics(y_true, y_pred, y_prob),
+        "caveat": (
+            "Small-N dataset (55 MapReduce applications: 11 Normal across WordCount/PageRank, 44 Anomalous); "
+            "7 Normal apps used to fit unsupervised Markov baseline and 4 Normal + 44 Anomalous held out in test."
+        ),
+    }
+
+
 def _evaluate_openstack(
     base_dir: Path,
     os_agent: AnomalyAgent,
@@ -234,7 +475,6 @@ def _evaluate_openstack(
         wdf = wdf.head(100).copy()
         edf = edf.head(100).copy()
 
-    # Entity-level evaluation via Channel 3 Order-1 Markov + Lifecycle Duration scorer
     scored_ent = os_agent.score_entity_sessions(edf)
     merged_ent = elbl.merge(
         scored_ent[["entity_id", "sequence_raw_score", "anomaly_score", "is_anomalous"]],
@@ -242,11 +482,13 @@ def _evaluate_openstack(
         how="inner",
     )
 
-    # Static 3-sigma baseline mapped to entity windows (shows why window volume rules miss VM lifecycle anomalies)
-    base_findings = StaticZScoreBaseline().score_dataframe(wdf)
-    base_triggered_wins = {
-        (f.service, f.window_index) for f in base_findings if f.baseline_triggered
-    }
+    base_df = StaticZScoreBaseline().score_dataframe_fast(wdf)
+    base_triggered_wins = set(
+        zip(
+            base_df.loc[base_df["baseline_triggered"] == 1, "service"].astype(str),
+            base_df.loc[base_df["baseline_triggered"] == 1, "window_index"].astype(int),
+        )
+    )
     base_ent_pred = np.array(
         [
             1 if (str(s), int(w)) in base_triggered_wins else 0
@@ -281,11 +523,7 @@ def _evaluate_scenarios_ablation(
     store: LogPulseStore | None,
     smoke: bool,
 ) -> dict[str, Any]:
-    """Table 2: Controlled 5-Scenario Ablation (Static 3σ vs Uncorrelated IF vs LogPulse 5-Agent).
-
-    Uses Leave-One-Scenario-Out (LOSO) LightGBM so each scenario's predictions come from a model
-    that never saw that scenario during training.
-    """
+    """Table 2: Controlled 5-Scenario Ablation (Static 3σ vs Uncorrelated IF vs LogPulse 5-Agent LOSO)."""
     sc_lbl_path = base_dir / "splits" / "scenarios_labels.parquet"
     if not sc_lbl_path.exists():
         return {"status": "missing_scenarios_labels"}
@@ -293,7 +531,6 @@ def _evaluate_scenarios_ablation(
     sc_lbl_df = pd.read_parquet(sc_lbl_path)
     scenario_ids = sorted(sc_lbl_df["case_id"].unique().tolist())
 
-    # Uncorrelated IsolationForest ablation variant (Benign-Burst Gate disabled, Ch2-only trigger)
     clean_warmup_frames = []
     sc_data: dict[str, tuple[pd.DataFrame, list[dict[str, Any]]]] = {}
     for cid in scenario_ids:
@@ -318,7 +555,6 @@ def _evaluate_scenarios_ablation(
     if clean_warmup_frames:
         iforest_only_agent.fit(pd.concat(clean_warmup_frames, ignore_index=True))
 
-    # Precompute causal features for every scenario so LOSO LightGBM is fast and zero-leakage
     sc_features: dict[str, pd.DataFrame] = {}
     sc_findings_map: dict[str, list[Any]] = {}
     sc_base_map: dict[str, list[Any]] = {}
@@ -341,7 +577,6 @@ def _evaluate_scenarios_ablation(
         sc_base_map[cid] = StaticZScoreBaseline().score_dataframe(wdf)
         sc_if_map[cid] = iforest_only_agent.score_windows(wdf)
 
-    # Aggregate predictions across all 5 scenarios
     all_y: list[int] = []
     base_y: list[int] = []
     if_y: list[int] = []
@@ -360,16 +595,13 @@ def _evaluate_scenarios_ablation(
         wdf, edges = sc_data[cid]
         cur_df = sc_features[cid].copy()
 
-        # Train LOSO LightGBM on all OTHER scenarios
         other_dfs = [df for k, df in sc_features.items() if k != cid]
         loso_pred = PredictorAgent(n_estimators=10 if smoke else 60, min_child_samples=5 if smoke else 10)
         if other_dfs:
             train_other = pd.concat(other_dfs, ignore_index=True)
             loso_pred.fit(train_other, train_other["y_horizon_15m"].astype(int))
-        probs = loso_pred.predict_proba_frame(cur_df)
-        cur_df["loso_prob"] = probs
+        cur_df["loso_prob"] = loso_pred.predict_proba_frame(cur_df)
 
-        # Align baseline, uncorrelated IF (Ch2 only, no benign gate), and LogPulse findings
         base_map = {(f.window_index, f.service): int(f.baseline_triggered) for f in sc_base_map[cid]}
         if_map = {
             (f.window_index, f.service): int(f.channel_scores.get("ch2_iforest", 0.0) >= 0.55)
@@ -401,7 +633,6 @@ def _evaluate_scenarios_ablation(
         cur_df["lp_pred"] = lp_flags
         cur_df["lp_prob"] = lp_adj_probs
 
-        # Window-level aggregation for incident-level precision/recall/FPR/lead-time
         w_agg = cur_df.groupby("window_index", as_index=False).agg(
             y_horizon=("y_horizon_15m", "max"),
             y_fault=("is_fault_active", "max"),
@@ -437,7 +668,6 @@ def _evaluate_scenarios_ablation(
         if lt_l is not None:
             lead_lp.append(lt_l)
 
-        # RCA Top-1 accuracy on fault scenarios
         rca_hit = None
         pred_root = None
         true_root = None
@@ -499,6 +729,10 @@ def _evaluate_scenarios_ablation(
     }
 
 
+def _load_anomaly_or_default(path: Path) -> AnomalyAgent:
+    return AnomalyAgent.load(path) if path.exists() else AnomalyAgent()
+
+
 def run_evaluation(
     smoke: bool = False,
     settings: Settings | None = None,
@@ -506,7 +740,7 @@ def run_evaluation(
     models_dir: Path | None = None,
     db_path: Path | None = None,
 ) -> UnifiedEvalReport:
-    """Verify model checksums and run separated Real Held-Out + 5-Scenario Ablation evaluations."""
+    """Verify all 8 model checksums and run separated Real Held-Out (8 holdouts) + 5-Scenario Ablation evaluations."""
     cfg = settings or get_settings()
     base_dir = processed_dir or (cfg.data_dir / "processed" / "v2_smoke" if smoke else cfg.processed_dir)
     m_dir = models_dir or (cfg.project_root / "models" / "v2_smoke" if smoke else cfg.models_dir)
@@ -515,38 +749,28 @@ def run_evaluation(
     store = LogPulseStore(target_db) if target_db.exists() else None
     corr_agent = CorrelationAgent(topology_path=cfg.topology_path)
 
-    # Verify SHA-256 checksums for all artifacts before loading
+    # Verify SHA-256 checksums for all 8 artifacts before loading
     checksum_status: dict[str, bool] = {}
-    for name in [
-        "anomaly_aiops.joblib",
-        "anomaly_openstack.joblib",
-        "anomaly_scenarios.joblib",
-        "predictor_real_lgbm.joblib",
-        "predictor_lgbm.joblib",
-    ]:
+    for name in ALL_MODEL_ARTIFACTS:
         p = m_dir / name
         checksum_status[name] = verify_model_checksum(p) if p.exists() else False
 
-    aiops_agent = (
-        AnomalyAgent.load(m_dir / "anomaly_aiops.joblib")
-        if (m_dir / "anomaly_aiops.joblib").exists()
-        else AnomalyAgent()
-    )
-    os_agent = (
-        AnomalyAgent.load(m_dir / "anomaly_openstack.joblib")
-        if (m_dir / "anomaly_openstack.joblib").exists()
-        else AnomalyAgent()
-    )
-    sc_agent = (
-        AnomalyAgent.load(m_dir / "anomaly_scenarios.joblib")
-        if (m_dir / "anomaly_scenarios.joblib").exists()
-        else AnomalyAgent()
-    )
+    aiops_agent = _load_anomaly_or_default(m_dir / "anomaly_aiops.joblib")
+    os_agent = _load_anomaly_or_default(m_dir / "anomaly_openstack.joblib")
+    bgl_agent = _load_anomaly_or_default(m_dir / "anomaly_bgl.joblib")
+    hdfs_agent = _load_anomaly_or_default(m_dir / "anomaly_hdfs.joblib")
+    had_agent = _load_anomaly_or_default(m_dir / "anomaly_hadoop.joblib")
+    sc_agent = _load_anomaly_or_default(m_dir / "anomaly_scenarios.joblib")
     pred_real = PredictorAgent.load(m_dir / "predictor_real_lgbm.joblib", verify_checksum=True)
 
     real_held_out = {
-        "aiops_case1_test": _evaluate_aiops_case("aiops_case1", base_dir, aiops_agent, pred_real, corr_agent, store, smoke),
-        "aiops_case2_test": _evaluate_aiops_case("aiops_case2", base_dir, aiops_agent, pred_real, corr_agent, store, smoke),
+        "aiops_single_case1_test": _evaluate_aiops_case("aiops_single_case1", base_dir, aiops_agent, pred_real, corr_agent, store, smoke),
+        "aiops_single_case2_test": _evaluate_aiops_case("aiops_single_case2", base_dir, aiops_agent, pred_real, corr_agent, store, smoke),
+        "aiops_complex_case1_test": _evaluate_aiops_case("aiops_complex_case1", base_dir, aiops_agent, pred_real, corr_agent, store, smoke),
+        "aiops_complex_case2_test": _evaluate_aiops_case("aiops_complex_case2", base_dir, aiops_agent, pred_real, corr_agent, store, smoke),
+        "bgl_full_test": _evaluate_bgl(base_dir, bgl_agent, pred_real, corr_agent, smoke),
+        "hdfs_v1_test": _evaluate_hdfs(base_dir, hdfs_agent, pred_real, corr_agent, smoke),
+        "hadoop_jobs_test": _evaluate_hadoop(base_dir, had_agent, smoke),
         "openstack_abnormal": _evaluate_openstack(base_dir, os_agent, smoke),
     }
 
@@ -555,8 +779,13 @@ def run_evaluation(
     report = UnifiedEvalReport(
         generated_at=datetime.now(timezone.utc),
         datasets=[
-            "aiops_case1_test",
-            "aiops_case2_test",
+            "aiops_single_case1_test",
+            "aiops_single_case2_test",
+            "aiops_complex_case1_test",
+            "aiops_complex_case2_test",
+            "bgl_full_test",
+            "hdfs_v1_test",
+            "hadoop_jobs_test",
             "openstack_abnormal",
             "5_controlled_scenarios",
         ],
@@ -568,9 +797,11 @@ def run_evaluation(
             "scenario_controlled_ablation": scenario_ablation,
         },
         notes=[
-            "Real Held-Out Benchmarks and 5-Scenario Controlled Ablations are strictly separated.",
-            "Real LightGBM predictor (`predictor_real_lgbm.joblib`) is trained exclusively on real chronological train splits with 1-min boundary purge and zero test/scenario rows.",
+            "Table 1 (Real Held-Out Benchmarks across 8 real holdouts / 5 domains) and Table 2 (5-Scenario Controlled Ablation) are strictly separated.",
+            "Each real domain calibrates its own AnomalyAgent on strictly fault-free train rows to prevent cross-domain baseline dilution.",
+            "Real LightGBM (`predictor_real_lgbm.joblib`) is trained exclusively on real purged train splits across all 5 real domains with native NaN routing and domain-balanced sample weights (zero test/scenario leakage).",
             "OpenStack abnormal trace (2017-05-14) predates normal1/2 (2017-05-16..17) and lacks CPU/RAM metrics; evaluated honestly as cross-day out-of-distribution VM entity-session detection.",
+            "Hadoop has 55 total applications (11 Normal, 44 Anomalous); Normal jobs are stratified ~65%/35% across train/test with all anomalous jobs held out in test.",
             "All 5 scenario LightGBM metrics use Leave-One-Scenario-Out (LOSO) to prevent in-sample bias.",
         ],
     )
@@ -582,7 +813,7 @@ def run_evaluation(
 
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
-    parser = argparse.ArgumentParser(description="LogPulse Phase 2 Unified Evaluation CLI")
+    parser = argparse.ArgumentParser(description="LogPulse Phase 2R Unified Multi-Domain Evaluation CLI")
     parser.add_argument("--smoke", action="store_true", help="Fast smoke evaluation")
     args = parser.parse_args()
     report = run_evaluation(smoke=args.smoke)

@@ -228,23 +228,64 @@ def test_cross_platform_file_lock(tmp_path: Path) -> None:
         assert lock_file.exists()
 
 
+def test_zero_label_leakage_in_agents_modules() -> None:
+    agents_dir = Path(__file__).resolve().parent.parent / "backend" / "agents"
+    forbidden = ("groundtruth.json", "anomaly_labels.txt", "anomaly_label.csv", "abnormal_label.txt")
+    for py_file in sorted(agents_dir.glob("*.py")):
+        text = py_file.read_text(encoding="utf-8").lower()
+        for token in forbidden:
+            assert token not in text, f"Label leakage token `{token}` found in {py_file.name}"
+
+
 def test_ml_smoke_pipeline_end_to_end(tmp_path: Path) -> None:
     cfg = get_settings()
     smoke_data = cfg.data_dir / "processed" / "v2_smoke"
     if not smoke_data.exists():
-        pytest.skip("Run `python -m backend.ingest.cli --smoke` first")
+        pytest.skip("Run `python -m backend.ingest.cli --smoke --force` first")
 
     models_out = tmp_path / "models_smoke"
     split_rep = build_all_splits(smoke=True, processed_dir=smoke_data)
     assert (smoke_data / "data_quality_report.json").exists()
-    assert "openstack" in split_rep["datasets"]
+    for ds in (
+        "aiops_single_case1",
+        "aiops_single_case2",
+        "aiops_complex_case1",
+        "aiops_complex_case2",
+        "bgl_full",
+        "hdfs_v1",
+        "hadoop_jobs",
+        "openstack",
+        "scenarios",
+    ):
+        assert ds in split_rep["datasets"], f"Missing `{ds}` in data_quality_report.json"
 
     train_rep = run_training(smoke=True, force=True, processed_dir=smoke_data, models_dir=models_out)
     assert (models_out / "sha256sums.txt").exists()
-    assert len(train_rep["sha256sums"]) >= 4
+    expected_models = {
+        "anomaly_aiops.joblib",
+        "anomaly_openstack.joblib",
+        "anomaly_bgl.joblib",
+        "anomaly_hdfs.joblib",
+        "anomaly_hadoop.joblib",
+        "anomaly_scenarios.joblib",
+        "predictor_real_lgbm.joblib",
+        "predictor_lgbm.joblib",
+    }
+    assert expected_models.issubset(set(train_rep["sha256sums"].keys()))
 
     eval_rep = run_evaluation(smoke=True, processed_dir=smoke_data, models_dir=models_out)
     assert (smoke_data / "eval_unified.json").exists()
-    assert "real_held_out_benchmarks" in eval_rep.ablation_summary
+    real_bench = eval_rep.ablation_summary["real_held_out_benchmarks"]
+    for key in (
+        "aiops_single_case1_test",
+        "aiops_single_case2_test",
+        "aiops_complex_case1_test",
+        "aiops_complex_case2_test",
+        "bgl_full_test",
+        "hdfs_v1_test",
+        "hadoop_jobs_test",
+        "openstack_abnormal",
+    ):
+        assert key in real_bench, f"Missing `{key}` in Table 1 real_held_out_benchmarks"
     assert "scenario_controlled_ablation" in eval_rep.ablation_summary
     assert all(eval_rep.ablation_summary["sha256_verification"].values())

@@ -266,27 +266,39 @@ export interface RealAIOpsBench {
   case_id: string;
   split?: string;
   test_windows?: number;
+  test_service_rows?: number;
   fault_windows_in_test?: number;
   baseline_3sigma_window?: BinaryMetricsRow;
   logpulse_anomaly_window?: BinaryMetricsRow;
+  logpulse_anomaly_service_horizon?: BinaryMetricsRow;
   logpulse_predictor_lgbm_h15m?: BinaryMetricsRow;
+  logpulse_predictor_lgbm_window_h15m?: BinaryMetricsRow;
   rca?: {
     true_root_service: string | null;
     predicted_root_service: string | null;
     top1_hit: boolean | null;
     in_affected?: boolean | null;
+    episodes_evaluated?: number;
+    episodes_top1_hits?: number;
+    episodes_in_affected?: number;
   };
 }
 
-export interface RealOpenStackBench {
+export interface RealEntityBench {
   case_id: string;
+  evaluation_unit?: string;
+  split?: string;
   total_entities?: number;
+  total_test_entities?: number;
   true_anomalous_entities?: number;
   detected_anomalous_entities?: number;
   baseline_3sigma_entity?: BinaryMetricsRow;
   logpulse_ch3_markov_entity?: BinaryMetricsRow;
+  logpulse_predictor_lgbm_h15m?: BinaryMetricsRow;
   caveat?: string;
 }
+
+export type RealHoldoutBench = RealAIOpsBench & RealEntityBench;
 
 export interface UnifiedEvalReport {
   generated_at: string;
@@ -295,11 +307,7 @@ export interface UnifiedEvalReport {
   ablation_summary: {
     mode?: string;
     sha256_verification?: Record<string, boolean>;
-    real_held_out_benchmarks?: {
-      aiops_case1_test?: RealAIOpsBench;
-      aiops_case2_test?: RealAIOpsBench;
-      openstack_abnormal?: RealOpenStackBench;
-    };
+    real_held_out_benchmarks?: Record<string, RealHoldoutBench>;
     scenario_controlled_ablation?: {
       evaluation_protocol?: string;
       methods?: ScenarioAblationMethod[];

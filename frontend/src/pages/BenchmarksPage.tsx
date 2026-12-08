@@ -30,7 +30,7 @@ import {
   YAxis,
 } from "recharts";
 import { useEvaluation, usePatchConfig, useSystemTelemetry } from "../api/client";
-import type { AgentTraceStep, HealthResponse } from "../types/api";
+import type { AgentTraceStep, BinaryMetricsRow, HealthResponse, RealHoldoutBench } from "../types/api";
 
 interface BenchmarksPageProps {
   health?: HealthResponse;
@@ -42,6 +42,120 @@ function pct(val?: number | null): string {
   return `${(val * 100).toFixed(1)}%`;
 }
 
+function fmtAuroc(val?: number | null): string {
+  if (val === undefined || val === null) return "—";
+  return val.toFixed(3);
+}
+
+const HOLDOUT_ORDER: Array<{ key: string; label: string }> = [
+  { key: "aiops_single_case1_test", label: "AIOpsArena Single Case-1 Test" },
+  { key: "aiops_single_case2_test", label: "AIOpsArena Single Case-2 Test" },
+  { key: "aiops_complex_case1_test", label: "AIOpsArena Complex Case-1 Test" },
+  { key: "aiops_complex_case2_test", label: "AIOpsArena Complex Case-2 Test" },
+  { key: "bgl_full_test", label: "LogHub BGL Full Test (25%)" },
+  { key: "hdfs_v1_test", label: "LogHub HDFS_v1 Test (229.7k Blocks)" },
+  { key: "hadoop_jobs_test", label: "LogHub Hadoop Test (48 Jobs)" },
+  { key: "openstack_abnormal", label: "LogHub OpenStack Abnormal (198 VMs)" },
+  { key: "aiops_case1_test", label: "AIOpsArena Case-1 Test" },
+  { key: "aiops_case2_test", label: "AIOpsArena Case-2 Test" },
+];
+
+interface RealDisplayRow {
+  id: string;
+  dataset: string;
+  stage: string;
+  metrics: BinaryMetricsRow;
+  highlight: boolean;
+  note: string;
+}
+
+function buildRealHoldoutRows(realBench?: Record<string, RealHoldoutBench>): RealDisplayRow[] {
+  if (!realBench) return [];
+  const rows: RealDisplayRow[] = [];
+  const seen = new Set<string>();
+
+  const orderedEntries: Array<[string, string, RealHoldoutBench]> = [];
+  for (const spec of HOLDOUT_ORDER) {
+    if (realBench[spec.key]) {
+      orderedEntries.push([spec.key, spec.label, realBench[spec.key]]);
+      seen.add(spec.key);
+    }
+  }
+  for (const [key, val] of Object.entries(realBench)) {
+    if (!seen.has(key) && val) {
+      orderedEntries.push([key, key.replace(/_/g, " "), val]);
+    }
+  }
+
+  for (const [key, label, item] of orderedEntries) {
+    // Window-based holdouts (AIOpsArena single/complex, BGL)
+    if (item.baseline_3sigma_window) {
+      rows.push({
+        id: `${key}-base`,
+        dataset: label,
+        stage: "Static 3σ Baseline",
+        metrics: item.baseline_3sigma_window,
+        highlight: false,
+        note: `${item.test_windows ?? 0} test wins (${item.fault_windows_in_test ?? 0} fault wins)`,
+      });
+    }
+    if (item.logpulse_anomaly_window) {
+      const rca = item.rca;
+      const rcaText =
+        rca && rca.episodes_evaluated
+          ? `RCA Top-1: ${rca.episodes_top1_hits ?? 0}/${rca.episodes_evaluated} (${rca.predicted_root_service ?? "—"})`
+          : rca && rca.predicted_root_service
+            ? `RCA Top-1 ${rca.top1_hit ? "HIT" : "MISS"} (${rca.predicted_root_service})`
+            : "Per-domain calibrated Agent 2";
+      rows.push({
+        id: `${key}-anom`,
+        dataset: label,
+        stage: "LogPulse Agent 2 (Anomaly + RCA)",
+        metrics: item.logpulse_anomaly_window,
+        highlight: true,
+        note: rcaText,
+      });
+    }
+    if (item.logpulse_predictor_lgbm_h15m && !item.logpulse_ch3_markov_entity) {
+      rows.push({
+        id: `${key}-lgbm`,
+        dataset: label,
+        stage: "LogPulse Real LightGBM (H=15m)",
+        metrics: item.logpulse_predictor_lgbm_h15m,
+        highlight: key === "bgl_full_test" || key === "aiops_single_case2_test",
+        note: "5-domain LightGBM (native NaN, zero test leakage)",
+      });
+    }
+
+    // Entity-session holdouts (HDFS_v1, Hadoop, OpenStack)
+    if (item.baseline_3sigma_entity) {
+      const totalEnt = item.total_test_entities ?? item.total_entities ?? 0;
+      const trueAnom = item.true_anomalous_entities ?? 0;
+      rows.push({
+        id: `${key}-ent-base`,
+        dataset: label,
+        stage: "Static 3σ Baseline (Entity)",
+        metrics: item.baseline_3sigma_entity,
+        highlight: false,
+        note: `${item.baseline_3sigma_entity.tp} / ${trueAnom} anomalous entities (${totalEnt.toLocaleString()} total)`,
+      });
+    }
+    if (item.logpulse_ch3_markov_entity) {
+      const trueAnom = item.true_anomalous_entities ?? 0;
+      const detAnom = item.detected_anomalous_entities ?? item.logpulse_ch3_markov_entity.tp;
+      rows.push({
+        id: `${key}-ent-markov`,
+        dataset: label,
+        stage: "LogPulse Ch3 Markov + Lifecycle",
+        metrics: item.logpulse_ch3_markov_entity,
+        highlight: true,
+        note: `${detAnom.toLocaleString()} / ${trueAnom.toLocaleString()} anomalous entities detected`,
+      });
+    }
+  }
+  return rows;
+}
+
 export function BenchmarksPage({ health, latestTrace }: BenchmarksPageProps) {
   const theme = useTheme();
   const { data: evalReport, isLoading: evalLoading, error: evalError } = useEvaluation();
@@ -51,6 +165,7 @@ export function BenchmarksPage({ health, latestTrace }: BenchmarksPageProps) {
   const ablationMethods =
     evalReport?.ablation_summary.scenario_controlled_ablation?.methods ?? evalReport?.models ?? [];
   const realBench = evalReport?.ablation_summary.real_held_out_benchmarks;
+  const realRows = buildRealHoldoutRows(realBench);
   const shaMap = evalReport?.ablation_summary.sha256_verification ?? {};
   const allShaOk =
     health?.sha256_verified ??
@@ -174,13 +289,16 @@ export function BenchmarksPage({ health, latestTrace }: BenchmarksPageProps) {
         </Stack>
       </Paper>
 
-      {/* Section B: Real Held-Out Datasets */}
+      {/* Section B: Real Held-Out Datasets (All 5 Real Domains / 8 Holdouts) */}
       <Paper sx={{ p: 2.5 }}>
         <Stack spacing={2}>
           <Box>
-            <Typography variant="h6">Section B — Real Held-Out Benchmarks (Zero Test/Scenario Leakage)</Typography>
+            <Typography variant="h6">
+              Section B — Real Held-Out Benchmarks Across 5 Domains (Zero Test/Scenario Leakage)
+            </Typography>
             <Typography variant="caption" color="text.secondary">
-              Strict chronological purged splits on AIOpsArena Case-1/2 and cross-day VM entity holdout on LogHub OpenStack.
+              Strict chronological purged splits on AIOpsArena Single/Complex, BGL, and HDFS_v1; stratified small-N
+              holdout on Hadoop; cross-day VM entity holdout on LogHub OpenStack.
             </Typography>
           </Box>
 
@@ -199,117 +317,51 @@ export function BenchmarksPage({ health, latestTrace }: BenchmarksPageProps) {
                 </TableRow>
               </TableHead>
               <TableBody>
-                {realBench?.aiops_case1_test && (
-                  <>
-                    <TableRow>
-                      <TableCell>AIOpsArena Case-1 Test</TableCell>
-                      <TableCell>Static 3σ Baseline</TableCell>
-                      <TableCell align="right">{pct(realBench.aiops_case1_test.baseline_3sigma_window?.precision)}</TableCell>
-                      <TableCell align="right">{pct(realBench.aiops_case1_test.baseline_3sigma_window?.recall)}</TableCell>
-                      <TableCell align="right">{pct(realBench.aiops_case1_test.baseline_3sigma_window?.f1)}</TableCell>
-                      <TableCell align="right">{pct(realBench.aiops_case1_test.baseline_3sigma_window?.fpr)}</TableCell>
-                      <TableCell align="right">{realBench.aiops_case1_test.baseline_3sigma_window?.auroc?.toFixed(3) ?? "—"}</TableCell>
-                      <TableCell>100% false-alarm rate on clean test windows</TableCell>
-                    </TableRow>
-                    <TableRow sx={{ bgcolor: "action.selected" }}>
-                      <TableCell sx={{ fontWeight: 600 }}>AIOpsArena Case-1 Test</TableCell>
-                      <TableCell sx={{ fontWeight: 600 }}>LogPulse Agent 2 (Anomaly)</TableCell>
-                      <TableCell align="right">{pct(realBench.aiops_case1_test.logpulse_anomaly_window?.precision)}</TableCell>
-                      <TableCell align="right">{pct(realBench.aiops_case1_test.logpulse_anomaly_window?.recall)}</TableCell>
-                      <TableCell align="right" sx={{ fontWeight: 600 }}>
-                        {pct(realBench.aiops_case1_test.logpulse_anomaly_window?.f1)}
-                      </TableCell>
-                      <TableCell align="right">{pct(realBench.aiops_case1_test.logpulse_anomaly_window?.fpr)}</TableCell>
-                      <TableCell align="right" sx={{ fontWeight: 600 }}>
-                        {realBench.aiops_case1_test.logpulse_anomaly_window?.auroc?.toFixed(3) ?? "—"}
-                      </TableCell>
-                      <TableCell>86% FPR reduction; true root in affected graph</TableCell>
-                    </TableRow>
-                    <TableRow>
-                      <TableCell>AIOpsArena Case-1 Test</TableCell>
-                      <TableCell>LogPulse Real LightGBM (H=15m)</TableCell>
-                      <TableCell align="right">{pct(realBench.aiops_case1_test.logpulse_predictor_lgbm_h15m?.precision)}</TableCell>
-                      <TableCell align="right">{pct(realBench.aiops_case1_test.logpulse_predictor_lgbm_h15m?.recall)}</TableCell>
-                      <TableCell align="right">{pct(realBench.aiops_case1_test.logpulse_predictor_lgbm_h15m?.f1)}</TableCell>
-                      <TableCell align="right">{pct(realBench.aiops_case1_test.logpulse_predictor_lgbm_h15m?.fpr)}</TableCell>
-                      <TableCell align="right">
-                        {realBench.aiops_case1_test.logpulse_predictor_lgbm_h15m?.auroc?.toFixed(3) ?? "—"}
-                      </TableCell>
-                      <TableCell>Trained strictly on real train split</TableCell>
-                    </TableRow>
-                  </>
-                )}
-
-                {realBench?.aiops_case2_test && (
-                  <>
-                    <TableRow>
-                      <TableCell>AIOpsArena Case-2 Test</TableCell>
-                      <TableCell>Static 3σ Baseline</TableCell>
-                      <TableCell align="right">{pct(realBench.aiops_case2_test.baseline_3sigma_window?.precision)}</TableCell>
-                      <TableCell align="right">{pct(realBench.aiops_case2_test.baseline_3sigma_window?.recall)}</TableCell>
-                      <TableCell align="right">{pct(realBench.aiops_case2_test.baseline_3sigma_window?.f1)}</TableCell>
-                      <TableCell align="right">{pct(realBench.aiops_case2_test.baseline_3sigma_window?.fpr)}</TableCell>
-                      <TableCell align="right">{realBench.aiops_case2_test.baseline_3sigma_window?.auroc?.toFixed(3) ?? "—"}</TableCell>
-                      <TableCell>100% false-alarm rate</TableCell>
-                    </TableRow>
-                    <TableRow sx={{ bgcolor: "action.selected" }}>
-                      <TableCell sx={{ fontWeight: 600 }}>AIOpsArena Case-2 Test</TableCell>
-                      <TableCell sx={{ fontWeight: 600 }}>LogPulse Agent 2 + RCA</TableCell>
-                      <TableCell align="right">{pct(realBench.aiops_case2_test.logpulse_anomaly_window?.precision)}</TableCell>
-                      <TableCell align="right">{pct(realBench.aiops_case2_test.logpulse_anomaly_window?.recall)}</TableCell>
-                      <TableCell align="right">{pct(realBench.aiops_case2_test.logpulse_anomaly_window?.f1)}</TableCell>
-                      <TableCell align="right">{pct(realBench.aiops_case2_test.logpulse_anomaly_window?.fpr)}</TableCell>
-                      <TableCell align="right">{realBench.aiops_case2_test.logpulse_anomaly_window?.auroc?.toFixed(3) ?? "—"}</TableCell>
-                      <TableCell>
-                        94% FPR reduction · RCA Top-1{" "}
-                        {realBench.aiops_case2_test.rca?.top1_hit ? "HIT" : "MISS"} (
-                        {realBench.aiops_case2_test.rca?.predicted_root_service})
-                      </TableCell>
-                    </TableRow>
-                  </>
-                )}
-
-                {realBench?.openstack_abnormal && (
-                  <>
-                    <TableRow>
-                      <TableCell>LogHub OpenStack Abnormal</TableCell>
-                      <TableCell>Static 3σ Baseline</TableCell>
-                      <TableCell align="right">{pct(realBench.openstack_abnormal.baseline_3sigma_entity?.precision)}</TableCell>
-                      <TableCell align="right">{pct(realBench.openstack_abnormal.baseline_3sigma_entity?.recall)}</TableCell>
-                      <TableCell align="right">{pct(realBench.openstack_abnormal.baseline_3sigma_entity?.f1)}</TableCell>
-                      <TableCell align="right">{pct(realBench.openstack_abnormal.baseline_3sigma_entity?.fpr)}</TableCell>
-                      <TableCell align="right">—</TableCell>
-                      <TableCell>0 / {realBench.openstack_abnormal.true_anomalous_entities} anomalous VMs detected</TableCell>
-                    </TableRow>
-                    <TableRow sx={{ bgcolor: "action.selected" }}>
-                      <TableCell sx={{ fontWeight: 600 }}>LogHub OpenStack Abnormal</TableCell>
-                      <TableCell sx={{ fontWeight: 600 }}>LogPulse Ch3 Markov + Lifecycle</TableCell>
-                      <TableCell align="right">{pct(realBench.openstack_abnormal.logpulse_ch3_markov_entity?.precision)}</TableCell>
-                      <TableCell align="right" sx={{ fontWeight: 600 }}>
-                        {pct(realBench.openstack_abnormal.logpulse_ch3_markov_entity?.recall)}
-                      </TableCell>
-                      <TableCell align="right" sx={{ fontWeight: 600 }}>
-                        {pct(realBench.openstack_abnormal.logpulse_ch3_markov_entity?.f1)}
-                      </TableCell>
-                      <TableCell align="right">{pct(realBench.openstack_abnormal.logpulse_ch3_markov_entity?.fpr)}</TableCell>
-                      <TableCell align="right" sx={{ fontWeight: 600 }}>
-                        {realBench.openstack_abnormal.logpulse_ch3_markov_entity?.auroc?.toFixed(4) ?? "—"}
-                      </TableCell>
-                      <TableCell>
-                        {realBench.openstack_abnormal.detected_anomalous_entities} /{" "}
-                        {realBench.openstack_abnormal.true_anomalous_entities} anomalous VMs detected
-                      </TableCell>
-                    </TableRow>
-                  </>
-                )}
+                {realRows.map((row) => (
+                  <TableRow
+                    key={row.id}
+                    sx={{ bgcolor: row.highlight ? "action.selected" : undefined }}
+                  >
+                    <TableCell sx={{ fontWeight: row.highlight ? 600 : 400 }}>{row.dataset}</TableCell>
+                    <TableCell sx={{ fontWeight: row.highlight ? 600 : 400 }}>{row.stage}</TableCell>
+                    <TableCell align="right">{pct(row.metrics.precision)}</TableCell>
+                    <TableCell align="right" sx={{ fontWeight: row.highlight ? 600 : 400 }}>
+                      {pct(row.metrics.recall)}
+                    </TableCell>
+                    <TableCell align="right" sx={{ fontWeight: row.highlight ? 600 : 400 }}>
+                      {pct(row.metrics.f1)}
+                    </TableCell>
+                    <TableCell align="right">{pct(row.metrics.fpr)}</TableCell>
+                    <TableCell align="right" sx={{ fontWeight: row.highlight ? 600 : 400 }}>
+                      {fmtAuroc(row.metrics.auroc)}
+                    </TableCell>
+                    <TableCell>{row.note}</TableCell>
+                  </TableRow>
+                ))}
               </TableBody>
             </Table>
           </TableContainer>
 
           <Alert severity="info">
-            <strong>Methodological Transparency & Split Caveats:</strong>{" "}
-            {realBench?.openstack_abnormal?.caveat ||
-              "LogHub OpenStack abnormal (2017-05-14) predates normal1/2 (2017-05-16..17) and has 100% NaN CPU/RAM metrics. AIOpsArena Case-2 Fault 1 begins after a 22-minute baseline and targets external redis-cart-0 (observed via cartservice)."}
+            <Typography variant="subtitle2" sx={{ mb: 0.5 }}>
+              Methodological Transparency &amp; Split Caveats
+            </Typography>
+            <Box component="ul" sx={{ m: 0, pl: 2.25 }}>
+              {(evalReport?.notes && evalReport.notes.length > 0
+                ? evalReport.notes
+                : [
+                    "Real Held-Out Benchmarks and 5-Scenario Controlled Ablations are strictly separated.",
+                    "OpenStack abnormal (2017-05-14) predates normal1/2 (2017-05-16..17) and lacks CPU/RAM metrics.",
+                    "Hadoop has 55 total applications (11 Normal, 44 Anomalous); Normal jobs are stratified across train/test with all anomalous jobs held out in test.",
+                  ]
+              ).map((note) => (
+                <li key={note}>
+                  <Typography variant="caption" component="span">
+                    {note}
+                  </Typography>
+                </li>
+              ))}
+            </Box>
           </Alert>
         </Stack>
       </Paper>
