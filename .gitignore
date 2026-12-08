@@ -38,7 +38,7 @@ data/processed/logpulse_v2.db*
 data/processed/logpulse_v2_smoke.db*
 data/processed/uploads/
 models/anomaly/
-models/v2/
+models/v2/.train.lock
 models/v2_smoke/
 frontend/node_modules/
 frontend/dist/

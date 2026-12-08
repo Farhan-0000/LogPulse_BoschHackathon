@@ -1,0 +1,43 @@
+{
+  "mode": "full",
+  "generated_at": "2026-12-08T03:46:07.218433Z",
+  "models_dir": "S:\\Y4\\S8\\Bosch Hackathon\\models\\v2",
+  "artifacts": {
+    "anomaly_aiops.joblib": {
+      "status": "trained",
+      "clean_rows": 3789,
+      "fused_threshold": 0.598
+    },
+    "anomaly_openstack.joblib": {
+      "status": "trained",
+      "clean_windows": 6536,
+      "clean_sessions": 1872,
+      "entity_threshold": 5.0
+    },
+    "anomaly_scenarios.joblib": {
+      "status": "trained",
+      "clean_warmup_rows": 160,
+      "fused_threshold": 0.55
+    },
+    "predictor_real_lgbm.joblib": {
+      "status": "trained",
+      "rows": 5594,
+      "positives": 74,
+      "model_variant": "lightgbm"
+    },
+    "predictor_lgbm.joblib": {
+      "status": "trained",
+      "rows": 6074,
+      "positives": 334,
+      "model_variant": "lightgbm"
+    }
+  },
+  "sha256sums": {
+    "anomaly_aiops.joblib": "0a3b6a9c83e4078c92ed82cc3987f6ac4c87f59a79dd0861a57a36b5c10b3b0c",
+    "anomaly_openstack.joblib": "ad628076731b4e92120c80ea4f4e0bb6073f5bddbe4ddf7ba08a0a993f4f411b",
+    "anomaly_scenarios.joblib": "3d64a38ebc36bb0e5596cd865dab4214841f8bf790e73e3293ab4e217856b365",
+    "predictor_lgbm.joblib": "043e2b3e2475e497880f793de973b1d51f39d4653fdd9b575bf4bf6c7a30fdd3",
+    "predictor_real_lgbm.joblib": "1bcf935e89a835117494c6f4d7ae6eb9280985f68d46959f9169360db7e2c446"
+  },
+  "elapsed_s": 12.05
+}
