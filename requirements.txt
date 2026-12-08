@@ -1,21 +1,33 @@
-# LogPulse: Predictive Incident Intelligence — Backend Dependencies
+# LogPulse: Predictive Incident Intelligence (v2) — Backend Dependencies (Python 3.11+)
+# Optional local LLM runtime (zero cloud API keys required; instant offline fallback built in):
+#   ollama pull qwen3.5:4b
+
+# API, Validation & Configuration
 fastapi>=0.115.0
 uvicorn>=0.30.0
 pydantic>=2.9.0
 pydantic-settings>=2.5.0
+python-multipart>=0.0.9
+PyYAML>=6.0
+
+# Data Processing & Columnar Storage
 numpy>=1.26.0
 pandas>=2.2.0
 pyarrow>=17.0.0
+tqdm>=4.66.0
+
+# Log Mining, Unsupervised Anomaly Detection, Causal Graph & Predictive ML
+drain3>=0.9.11
 scikit-learn>=1.5.0
 scipy>=1.13.0
 lightgbm>=4.5.0
 networkx>=3.2
-drain3>=0.9.11
+joblib>=1.4.0
+
+# Multi-Agent LangGraph Orchestration & Local Ollama HTTP Client
 langgraph>=0.2.50
 langchain-core>=0.3.0
-PyYAML>=6.0
 httpx>=0.27.0
-tqdm>=4.66.0
-joblib>=1.4.0
-python-multipart>=0.0.9
+
+# Automated Testing
 pytest>=8.0.0
