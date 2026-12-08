@@ -181,13 +181,93 @@ class RemediationAction(BaseModel):
 
 
 class AgentTraceStep(BaseModel):
-    """Per-agent execution trace and latency record."""
+    """Per-agent execution trace, role, tools, evidence, validation, and latency record."""
 
     agent_name: str
+    agent_id: str = ""
+    role: str = ""
     status: Literal["ok", "skipped", "fallback", "error"] = "ok"
     latency_ms: float = 0.0
+    llm_used: str = "deterministic"
     summary: str = ""
+    tools_invoked: list[str] = Field(default_factory=list)
+    evidence_produced: list[str] = Field(default_factory=list)
+    validation_checks: list[str] = Field(default_factory=list)
     metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class AgentToolSpec(BaseModel):
+    """Structured tool specification registered to an agent in the multi-agent crew."""
+
+    name: str
+    kind: Literal[
+        "parser_engine",
+        "ml_model",
+        "graph_engine",
+        "storage_query",
+        "retrieval_index",
+        "llm_synthesizer",
+        "guardrail_rule",
+    ]
+    description: str
+    deterministic: bool = True
+
+
+class AgentLLMConfig(BaseModel):
+    """LLM or deterministic execution engine configuration for a specialist agent."""
+
+    execution_mode: Literal[
+        "deterministic_tool_agent",
+        "hybrid_ml_and_llm",
+        "deterministic_guardrail",
+    ]
+    llm_model: str
+    provider: str
+    temperature: float | None = None
+    timeout_seconds: float | None = None
+    air_gap_fallback: str
+    why_this_engine: str
+
+
+class AgentManifest(BaseModel):
+    """CrewAI-style specialist agent definition (role, goal, backstory, system prompt, tools, evidence & validation)."""
+
+    agent_id: str
+    agent_name: str
+    step_order: int
+    role: str
+    goal: str
+    backstory: str
+    system_prompt: str
+    llm_config: AgentLLMConfig
+    tools: list[AgentToolSpec] = Field(default_factory=list)
+    input_contract: str
+    output_contract: str
+    evidence_contract: list[str] = Field(default_factory=list)
+    validation_protocol: list[str] = Field(default_factory=list)
+    delegation_targets: list[str] = Field(default_factory=list)
+
+
+class ValidationLayerSpec(BaseModel):
+    """One layer in LogPulse's 4-layer offline + runtime validation architecture."""
+
+    layer: str
+    scope: str
+    method: str
+    acceptance_gate: str
+    evidence_artifact: str
+
+
+class AgentCrewSpecResponse(BaseModel):
+    """Complete multi-agent crew specification exposed by `GET /api/agents`."""
+
+    crew_name: str
+    orchestration_framework: str
+    agent_style: str
+    routing_policy: str
+    llm_runtime: dict[str, Any] = Field(default_factory=dict)
+    agents: list[AgentManifest] = Field(default_factory=list)
+    validation_layers: list[ValidationLayerSpec] = Field(default_factory=list)
 
 
 class CaseSummary(BaseModel):
@@ -278,6 +358,10 @@ class AdvisorQueryResponse(BaseModel):
     answer: str
     advisor_source: str
     source_tier: Literal["local_ollama", "deterministic_offline"] = "deterministic_offline"
+    agent_role: str = "Principal Incident Remediation & Natural-Language SRE Advisor"
+    system_prompt_id: str = "advisor_agent_v2"
+    llm_model: str = "deterministic_offline_synthesizer"
+    validation_summary: str = ""
     cited_log_ids: list[str] = Field(default_factory=list)
     matched_runbooks: list[str] = Field(default_factory=list)
     tools_used: list[str] = Field(default_factory=list)
@@ -330,3 +414,102 @@ class RuntimeConfigPatch(BaseModel):
     restart_cooldown_minutes: int | None = Field(default=None, ge=0)
     ollama_model: str | None = None
     ollama_timeout_seconds: float | None = Field(default=None, gt=0.0)
+
+
+# ---------------------------------------------------------------------------
+# Crew Investigation Schemas (Two-Step Ollama Tool-Calling + Verified Evidence)
+# ---------------------------------------------------------------------------
+
+
+class ToolCallRecord(BaseModel):
+    """Executed allowlisted tool invocation recorded during a crew agent investigation."""
+
+    tool_name: str
+    arguments: dict[str, Any] = Field(default_factory=dict)
+    source: Literal["llm_requested", "baseline_safety_net"]
+    status: Literal["ok", "error"]
+    latency_ms: float
+    result_summary: str
+    result_payload: dict[str, Any] = Field(default_factory=dict)
+    emitted_evidence_ids: list[str] = Field(default_factory=list)
+
+
+class AgentSynthesisPayload(BaseModel):
+    """Structured JSON schema requested from local Ollama in Step 2 (strictly grounded)."""
+
+    summary: str
+    observed_facts: list[str] = Field(default_factory=list)
+    hypotheses: list[str] = Field(default_factory=list)
+    evidence_ids: list[str] = Field(default_factory=list)
+    limitations: list[str] = Field(default_factory=list)
+    confidence: float = Field(ge=0.0, le=1.0)
+    handoff_note: str
+
+
+class AgentInvestigationStep(BaseModel):
+    """Audited investigation record emitted by one CrewAI-style agent in the pipeline."""
+
+    agent_id: str
+    agent_name: str
+    step_order: int
+    role: str
+    backstory: str
+    system_prompt: str
+    llm_model: str
+    execution_tier: Literal["local_ollama", "deterministic_offline", "deterministic_guardrail"]
+    status: Literal["ok", "fallback", "degraded", "error"]
+    latency_ms: float
+    tools_allowed: list[str] = Field(default_factory=list)
+    tool_calls: list[ToolCallRecord] = Field(default_factory=list)
+    summary: str
+    observed_facts: list[str] = Field(default_factory=list)
+    hypotheses: list[str] = Field(default_factory=list)
+    verified_evidence_ids: list[str] = Field(default_factory=list)
+    stripped_evidence_ids: list[str] = Field(default_factory=list)
+    limitations: list[str] = Field(default_factory=list)
+    confidence: float = Field(ge=0.0, le=1.0)
+    handoff_note: str
+    validation_notes: list[str] = Field(default_factory=list)
+
+
+class CrewValidationSummary(BaseModel):
+    """Aggregate deterministic validation and safety audit metrics across all crew steps."""
+
+    total_evidence_verified: int
+    hallucinated_evidence_stripped: int
+    tools_invoked_by_llm: int
+    tools_filled_by_safety_net: int
+    agents_executed_with_llm: int
+    agents_in_fallback_or_degraded: int
+    safety_approved: int
+    safety_clamped: int
+    safety_blocked: int
+    validation_checks: list[str] = Field(default_factory=list)
+
+
+class CrewInvestigationRequest(BaseModel):
+    """Operator request payload for an end-to-end multi-agent crew investigation."""
+
+    window_index: int | None = Field(default=None, ge=0)
+    question: str = (
+        "Investigate this incident window end-to-end, identify root cause, "
+        "assess failure risk, and recommend safe remediations."
+    )
+    ollama_model: str | None = None
+    force_offline: bool = False
+
+
+class CrewInvestigationResponse(BaseModel):
+    """Complete multi-agent crew investigation response with audited evidence and remediations."""
+
+    case_id: str
+    window_index: int
+    question: str
+    orchestrator: str
+    llm_model: str
+    execution_mode: Literal["local_ollama", "mixed_fallback", "deterministic_offline"]
+    total_latency_ms: float
+    executive_summary: str
+    agents: list[AgentInvestigationStep] = Field(default_factory=list)
+    remediations: list[RemediationAction] = Field(default_factory=list)
+    validation_summary: CrewValidationSummary

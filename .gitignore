@@ -34,6 +34,7 @@ data/processed/splits/
 data/processed/training/
 data/processed/v2/
 data/processed/v2_smoke/
+data/processed/*.zip
 data/processed/logpulse_v2.db*
 data/processed/logpulse_v2_smoke.db*
 data/processed/uploads/

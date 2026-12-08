@@ -30,6 +30,7 @@ from backend.schemas import (
     FailurePrediction,
     RiskLevel,
     ShapDriver,
+    TimelineEvent,
 )
 
 logger = logging.getLogger(__name__)
@@ -59,6 +60,26 @@ PREDICTOR_FEATURES: list[tuple[str, str]] = [
 
 FEATURE_NAMES: list[str] = [f for f, _ in PREDICTOR_FEATURES]
 DISPLAY_NAMES: dict[str, str] = dict(PREDICTOR_FEATURES)
+
+# Strictly risk-increasing features constrained to +1 in LightGBM so zero/inactive values
+# (e.g., consecutive_silent_mins == 0 on active services) cannot produce positive failure TreeSHAP.
+MONOTONE_INCREASING_FEATURES: frozenset[str] = frozenset(
+    {
+        "error_rate",
+        "timeout_or_restart_count",
+        "heartbeat_missing",
+        "consecutive_silent_mins",
+        "anomaly_score",
+        "ch1_metric_score",
+        "ch2_iforest_score",
+        "ch3_sequence_score",
+        "max_upstream_anomaly",
+        "affected_neighbor_count",
+    }
+)
+MONOTONE_CONSTRAINTS: list[int] = [
+    1 if name in MONOTONE_INCREASING_FEATURES else 0 for name in FEATURE_NAMES
+]
 
 # Saturation thresholds and minimum meaningful per-minute slopes for damped Holt TTF
 HOLT_TARGETS: list[tuple[str, float, float]] = [
@@ -286,6 +307,7 @@ class PredictorAgent:
             min_child_samples=min_child_samples,
             reg_lambda=reg_lambda,
             class_weight="balanced",
+            monotone_constraints=list(MONOTONE_CONSTRAINTS),
             random_state=random_state,
             verbosity=-1,
             n_jobs=2,
@@ -379,25 +401,105 @@ class PredictorAgent:
         return drivers
 
     @staticmethod
-    def _infer_risk_pattern(row_df: pd.DataFrame, target_finding: AnomalyFinding | None) -> str:
-        if target_finding is not None and target_finding.category == "BENIGN_SPIKE_SUPPRESSED":
+    def _map_category_to_risk_pattern(
+        category: str,
+        *,
+        service: str = "",
+        mem_mean_pct: float | None = None,
+        mem_delta_5m: float | None = None,
+    ) -> str | None:
+        cat = str(category or "").upper()
+        if cat == "BENIGN_SPIKE_SUPPRESSED":
             return "benign_batch_burst"
-        row = row_df.iloc[0]
-        if float(row.get("heartbeat_missing", 0.0) or 0.0) >= 1.0:
+        if cat == "HEARTBEAT_SILENCE":
             return "pod_heartbeat_silence"
+        if cat == "LATENCY_SPIKE":
+            return "latency_saturation"
+        if cat == "SEQUENCE_ANOMALY":
+            return "entity_sequence_anomaly"
+        if cat == "ERROR_SPIKE":
+            svc_l = service.lower()
+            is_cache_or_gw = any(
+                tok in svc_l for tok in ("cache", "redis", "gateway", "envoy", "proxy", "ingress")
+            )
+            if (
+                not is_cache_or_gw
+                and mem_mean_pct is not None
+                and not pd.isna(mem_mean_pct)
+                and float(mem_mean_pct) >= 80.0
+                and mem_delta_5m is not None
+                and not pd.isna(mem_delta_5m)
+                and float(mem_delta_5m) >= 2.0
+            ):
+                return "memory_leak_oom"
+            return "cascading_error_storm"
+        return None
+
+    @classmethod
+    def _infer_risk_pattern(
+        cls,
+        row_df: pd.DataFrame,
+        target_finding: AnomalyFinding | None,
+        risk_level: RiskLevel = "Low",
+        timeline: list[TimelineEvent] | None = None,
+    ) -> str:
+        row = row_df.iloc[0]
+        svc = str(row.get("service", "") or (target_finding.service if target_finding else ""))
         mem = row.get("mem_mean_pct")
         mem_d = row.get("mem_delta_5m")
-        if pd.notna(mem) and float(mem) >= 75.0 and pd.notna(mem_d) and float(mem_d) > 1.5:
+        mem_val = None if (mem is None or pd.isna(mem)) else float(mem)
+        mem_d_val = None if (mem_d is None or pd.isna(mem_d)) else float(mem_d)
+
+        if target_finding is not None:
+            mapped = cls._map_category_to_risk_pattern(
+                target_finding.category,
+                service=svc,
+                mem_mean_pct=mem_val,
+                mem_delta_5m=mem_d_val,
+            )
+            if mapped is not None:
+                return mapped
+
+        if float(row.get("heartbeat_missing", 0.0) or 0.0) >= 1.0:
+            return "pod_heartbeat_silence"
+        svc_l = svc.lower()
+        is_cache_or_gw = any(
+            tok in svc_l for tok in ("cache", "redis", "gateway", "envoy", "proxy", "ingress")
+        )
+        if not is_cache_or_gw and mem_val is not None and mem_val >= 80.0 and mem_d_val is not None and mem_d_val >= 2.0:
             return "memory_leak_oom"
         if float(row.get("error_rate", 0.0) or 0.0) >= 0.10:
             return "cascading_error_storm"
         lat = row.get("p95_latency_ms")
         if pd.notna(lat) and float(lat) >= 250.0:
             return "latency_saturation"
+        if not is_cache_or_gw and mem_val is not None and mem_val >= 75.0 and mem_d_val is not None and mem_d_val > 1.5:
+            return "memory_leak_oom"
         if float(row.get("ch3_sequence_score", 0.0) or 0.0) >= 0.50:
             return "entity_sequence_anomaly"
         if float(row.get("anomaly_score", 0.0) or 0.0) >= 0.40:
             return "metric_drift"
+
+        if risk_level in {"High", "Medium"}:
+            if timeline:
+                for prefer_svc in (True, False):
+                    for ev in reversed(timeline):
+                        if prefer_svc and svc and ev.service != svc:
+                            continue
+                        if ev.event_type in {"NORMAL", "BENIGN_SPIKE_SUPPRESSED"}:
+                            continue
+                        mapped = cls._map_category_to_risk_pattern(
+                            ev.event_type,
+                            service=ev.service,
+                            mem_mean_pct=mem_val,
+                            mem_delta_5m=mem_d_val,
+                        )
+                        if mapped is not None:
+                            return mapped
+                        if ev.event_type == "METRIC_DRIFT":
+                            return "metric_drift"
+            return "elevated_risk"
+
         return "nominal"
 
     def predict_incident(
@@ -465,7 +567,12 @@ class PredictorAgent:
 
         risk_level = risk_level_from_probability(prob)
         drivers = self._extract_shap_drivers(target_row, top_k=5)
-        risk_pattern = self._infer_risk_pattern(target_row, tf)
+        risk_pattern = self._infer_risk_pattern(
+            target_row,
+            tf,
+            risk_level=risk_level,
+            timeline=correlation.timeline,
+        )
 
         svc_hist = hist_win[hist_win["service"] == target_service]
         ttf_minutes, ttf_metric = estimate_damped_holt_ttf(svc_hist, risk_level=risk_level)

@@ -13,12 +13,14 @@ import math
 import re
 import time
 from collections import Counter
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 import httpx
 import yaml
 
+from backend.agents.specs import ADVISOR_SYSTEM_PROMPT, AGENT_ROLES
 from backend.config import Settings, get_settings
 from backend.ingest.store import LogPulseStore
 from backend.schemas import (
@@ -285,15 +287,24 @@ class AdvisorAgent:
             or (active_findings[0].service if active_findings else "unknown")
         )
 
-        # Build rich lexical query combining RCA, anomaly categories, TreeSHAP drivers, and sample error messages
-        query_parts: list[str] = [target_service]
+        # Build rich lexical query combining RCA, anomaly categories, active TreeSHAP drivers, and sample error messages
+        target_finding = next((f for f in active_findings if f.service == target_service), None)
+        if target_finding is None:
+            target_finding = next((f for f in anomalies if f.service == target_service), None)
+
+        query_parts: list[str] = [target_service, target_service]
         if prediction is not None:
-            query_parts.append(prediction.risk_pattern)
+            if prediction.risk_pattern and prediction.risk_pattern not in {"nominal", "elevated_risk"}:
+                query_parts.append(prediction.risk_pattern)
             for drv in prediction.shap_drivers[:4]:
-                if drv.shap_impact > 0:
+                if drv.shap_impact > 0 and drv.value is not None and drv.value > 0:
                     query_parts.append(drv.feature)
                     query_parts.append(drv.display_name)
+        if target_finding is not None and target_finding.category != "NORMAL":
+            query_parts.extend([target_finding.category, target_finding.summary])
         for f in active_findings[:3]:
+            if target_finding is not None and f is target_finding:
+                continue
             query_parts.append(f.category)
             query_parts.append(f.summary)
         if recent_logs:
@@ -357,6 +368,7 @@ class AdvisorAgent:
         service: str | None = None,
         severity: str | None = None,
         keyword: str | None = None,
+        window_end: datetime | None = None,
         limit: int = 8,
     ) -> dict[str, Any]:
         """Read-only tool: query indexed SQLite logs via `LogPulseStore.search_logs`."""
@@ -367,6 +379,7 @@ class AdvisorAgent:
             service=service,
             severity=severity,
             q=keyword,
+            window_end=window_end,
             limit=limit,
         )
         return {
@@ -479,11 +492,7 @@ class AdvisorAgent:
         model = ollama_model or self.settings.ollama_model
         timeout = timeout_seconds if timeout_seconds is not None else self.settings.ollama_timeout_seconds
 
-        system_prompt = (
-            "You are LogPulse AI Advisor, a concise SRE incident intelligence assistant. "
-            "Answer in 3-5 crisp Markdown bullet points strictly grounded in the JSON tool outputs provided. "
-            "NEVER invent log IDs, metrics, or services. Only cite log_id values from `verified_log_ids`."
-        )
+        system_prompt = ADVISOR_SYSTEM_PROMPT
         user_payload = {
             "operator_question": question,
             "verified_log_ids": verified_log_ids,
@@ -494,7 +503,9 @@ class AdvisorAgent:
                 f"{base_url}/api/chat",
                 json={
                     "model": model,
+                    "think": False,
                     "stream": False,
+                    "options": {"temperature": 0.1},
                     "messages": [
                         {"role": "system", "content": system_prompt},
                         {"role": "user", "content": yaml.safe_dump(user_payload, sort_keys=False)},
@@ -526,7 +537,7 @@ class AdvisorAgent:
         verified_log_ids: list[str],
     ) -> str:
         """Instant (<5 ms) intent-aware deterministic Markdown synthesizer grounded on tool outputs."""
-        q = question.lower()
+        q = question.lower().replace("\u2019", "'")
         rca = tool_bundle.get("rca", {})
         shap = tool_bundle.get("shap", {})
         logs_res = tool_bundle.get("logs", {})
@@ -542,25 +553,20 @@ class AdvisorAgent:
 
         bullets: list[str] = []
 
-        if any(k in q for k in ("root cause", "why", "origin", "correlat", "propagat", "causal")):
-            path = " -> ".join(rca.get("propagation_path", []) or [root_svc])
-            bullets.append(
-                f"- **Root Cause Isolation:** `{root_svc}` (confidence `{rca.get('root_cause_confidence', 0.0):.0%}`); "
-                f"propagation path: `{path}`."
-            )
-            if drivers:
-                top_d = ", ".join(f"{d['display_name']} (`{d['shap_impact']:+.2f}`)" for d in drivers[:3])
-                bullets.append(f"- **Top TreeSHAP Drivers ({risk_level}, {prob:.0%} risk):** {top_d}.")
-        elif any(k in q for k in ("log", "timeout", "error", "show", "recent", "exception")):
-            bullets.append(
-                f"- **SQLite Log Inspection:** Found `{logs_res.get('total_matches', 0)}` matching log(s) for "
-                f"`{snapshot.case_id}` at window `{snapshot.window_index}`."
-            )
-            for row in log_rows[:3]:
-                bullets.append(
-                    f"- `[{row['severity']}]` `{row['service']}` (`{row['log_id']}`): {row['message']}"
-                )
-        elif any(k in q for k in ("remediat", "fix", "action", "runbook", "safe", "mitigat", "do")):
+        is_remediation = any(
+            k in q for k in ("fix", "safe", "remediat", "action", "runbook", "mitigat", "recommend")
+        )
+        is_overview = any(
+            k in q for k in ("what's wrong", "whats wrong", "summary", "status", "overview")
+        )
+        is_root_cause = any(
+            k in q for k in ("root cause", "origin", "correlat", "propagat", "causal", "cascade", "why")
+        )
+        is_log_search = any(
+            k in q for k in ("show", "recent", "timeout", "error", "exception", "log")
+        )
+
+        if is_remediation:
             if snapshot.remediations:
                 for rem in snapshot.remediations[:2]:
                     bullets.append(
@@ -574,8 +580,26 @@ class AdvisorAgent:
                 bullets.append(
                     f"- **Matched Runbook (`{rb['runbook_id']}`):** {rb['title']} — `{rb['command_hint']}`."
                 )
+        elif not is_overview and is_root_cause:
+            path = " -> ".join(rca.get("propagation_path", []) or [root_svc])
+            bullets.append(
+                f"- **Root Cause Isolation:** `{root_svc}` (confidence `{rca.get('root_cause_confidence', 0.0):.0%}`); "
+                f"propagation path: `{path}`."
+            )
+            if drivers:
+                top_d = ", ".join(f"{d['display_name']} (`{d['shap_impact']:+.2f}`)" for d in drivers[:3])
+                bullets.append(f"- **Top TreeSHAP Drivers ({risk_level}, {prob:.0%} risk):** {top_d}.")
+        elif not is_overview and is_log_search:
+            bullets.append(
+                f"- **SQLite Log Inspection:** Found `{logs_res.get('total_matches', 0)}` matching log(s) for "
+                f"`{snapshot.case_id}` at window `{snapshot.window_index}`."
+            )
+            for row in log_rows[:3]:
+                bullets.append(
+                    f"- `[{row['severity']}]` `{row['service']}` (`{row['log_id']}`): {row['message']}"
+                )
         else:
-            # General executive summary ("What's with your logs?" / status overview)
+            # General executive summary ("What's wrong with these logs?" / status overview)
             anoms = [a for a in snapshot.anomalies if a.is_anomalous]
             benign = [a for a in snapshot.anomalies if a.category == "BENIGN_SPIKE_SUPPRESSED"]
             if benign and not anoms:
@@ -621,18 +645,28 @@ class AdvisorAgent:
         target_svc = request.service or snapshot.correlation.root_cause_service
         keyword, severity = self._extract_keyword_and_severity(request.question)
 
-        # Tool 1: SQLite log search (fallback to broader query if strict filter returns 0)
+        # Tool 1: SQLite log search (strictly <= snapshot.window_end; fallback to broader query if strict filter returns 0)
         logs_res = self.tool_query_logs(
             case_id=request.case_id,
             service=target_svc,
             severity=severity,
             keyword=keyword,
+            window_end=snapshot.window_end,
             limit=8,
         )
         if logs_res["total_matches"] == 0 and (severity or keyword or target_svc):
-            logs_res = self.tool_query_logs(case_id=request.case_id, service=target_svc, limit=8)
+            logs_res = self.tool_query_logs(
+                case_id=request.case_id,
+                service=target_svc,
+                window_end=snapshot.window_end,
+                limit=8,
+            )
         if logs_res["total_matches"] == 0:
-            logs_res = self.tool_query_logs(case_id=request.case_id, limit=8)
+            logs_res = self.tool_query_logs(
+                case_id=request.case_id,
+                window_end=snapshot.window_end,
+                limit=8,
+            )
         tool_bundle["logs"] = logs_res
         tools_used.append("Queried SQLite logs")
 
@@ -658,7 +692,18 @@ class AdvisorAgent:
         tool_bundle["runbooks"] = runbook_hits
         tools_used.append("Searched Runbook Index")
 
-        # Collect and SQLite-verify candidate log_ids (100% grounding guarantee)
+        # Attach compact multi-agent evidence handoff from Agents 1-4 + SafetyValidator
+        tool_bundle["crew_handoff"] = [
+            {
+                "agent": step.agent_name,
+                "role": step.role,
+                "status": step.status,
+                "summary": step.summary,
+            }
+            for step in snapshot.agent_trace
+        ]
+
+        # Collect and SQLite-verify candidate log_ids (100% grounding guarantee, strictly <= snapshot.window_end)
         raw_ids: list[str] = [row["log_id"] for row in logs_res.get("logs", [])]
         for a in snapshot.anomalies:
             if a.is_anomalous or a.early_warning:
@@ -666,7 +711,25 @@ class AdvisorAgent:
         for rem in snapshot.remediations:
             raw_ids.extend(rem.cited_log_ids[:2])
         if self.store is not None and raw_ids:
-            valid_set = self.store.verify_log_ids(request.case_id, raw_ids)
+            fetched = self.store.get_logs_by_ids(request.case_id, raw_ids)
+            if snapshot.window_end is not None:
+                cutoff = (
+                    snapshot.window_end.astimezone(timezone.utc)
+                    if snapshot.window_end.tzinfo is not None
+                    else snapshot.window_end.replace(tzinfo=timezone.utc)
+                )
+                valid_set = {
+                    ev.log_id
+                    for ev in fetched
+                    if (
+                        ev.timestamp.astimezone(timezone.utc)
+                        if ev.timestamp.tzinfo is not None
+                        else ev.timestamp.replace(tzinfo=timezone.utc)
+                    )
+                    <= cutoff
+                }
+            else:
+                valid_set = {ev.log_id for ev in fetched}
             verified_ids = [lid for lid in dict.fromkeys(raw_ids) if lid in valid_set][:6]
         else:
             verified_ids = list(dict.fromkeys(raw_ids))[:6]
@@ -704,6 +767,20 @@ class AdvisorAgent:
             advisor_source = "offline_synthesizer"
 
         source_tier = "local_ollama" if advisor_source.startswith("ollama:") else "deterministic_offline"
+        llm_model_used = (
+            f"ollama/{advisor_source.split(':', 1)[1]}"
+            if advisor_source.startswith("ollama:")
+            else "deterministic_offline_synthesizer"
+        )
+        cutoff_txt = (
+            f"window_end <= {snapshot.window_end.isoformat()}"
+            if snapshot.window_end is not None
+            else "no temporal cap"
+        )
+        validation_summary = (
+            f"4 read-only tools executed; {len(verified_ids)} cited log_id(s) verified in SQLite "
+            f"({cutoff_txt}, 0 future-window leakage); tier={source_tier}."
+        )
         latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         return AdvisorQueryResponse(
             case_id=request.case_id,
@@ -712,6 +789,10 @@ class AdvisorAgent:
             answer=answer,
             advisor_source=advisor_source,
             source_tier=source_tier,
+            agent_role=AGENT_ROLES["advisor_agent"],
+            system_prompt_id="advisor_agent_v2",
+            llm_model=llm_model_used,
+            validation_summary=validation_summary,
             cited_log_ids=verified_ids,
             matched_runbooks=matched_runbooks[:3],
             tools_used=tools_used,

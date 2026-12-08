@@ -1,7 +1,9 @@
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type {
   AdvisorQueryResponse,
+  AgentCrewSpecResponse,
   CaseSummary,
+  CrewInvestigationResponse,
   HealthResponse,
   IncidentSnapshot,
   LogSearchResponse,
@@ -155,6 +157,14 @@ export function useSystemTelemetry() {
   });
 }
 
+export function useAgentCrew() {
+  return useQuery({
+    queryKey: ["agent-crew"],
+    queryFn: ({ signal }) => apiFetch<AgentCrewSpecResponse>("/api/agents", { signal }),
+    staleTime: 30_000,
+  });
+}
+
 export function usePatchConfig() {
   const qc = useQueryClient();
   return useMutation({
@@ -167,6 +177,7 @@ export function usePatchConfig() {
     onSuccess: (telemetry) => {
       qc.setQueryData(["telemetry"], telemetry);
       qc.invalidateQueries({ queryKey: ["health"] });
+      qc.invalidateQueries({ queryKey: ["agent-crew"] });
     },
   });
 }
@@ -199,6 +210,29 @@ export function useAdvisorQuery() {
           body: JSON.stringify({
             question: payload.question,
             window_index: payload.windowIndex,
+          }),
+        }
+      ),
+  });
+}
+
+export function useRunCrewInvestigation() {
+  return useMutation({
+    mutationFn: (payload: {
+      caseId: string;
+      windowIndex: number;
+      question: string;
+      forceOffline?: boolean;
+    }) =>
+      apiFetch<CrewInvestigationResponse>(
+        `/api/cases/${encodeURIComponent(payload.caseId)}/investigate`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            window_index: payload.windowIndex,
+            question: payload.question,
+            force_offline: Boolean(payload.forceOffline),
           }),
         }
       ),

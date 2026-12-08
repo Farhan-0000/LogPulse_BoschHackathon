@@ -28,8 +28,11 @@ class Settings(BaseSettings):
     air_gap_mode: bool = Field(default=False, alias="AIR_GAP_MODE")
 
     ollama_base_url: str = Field(default="http://127.0.0.1:11434", alias="OLLAMA_BASE_URL")
-    ollama_model: str = Field(default="qwen2.5:3b", alias="OLLAMA_MODEL")
-    ollama_timeout_seconds: float = Field(default=3.0, alias="OLLAMA_TIMEOUT_SECONDS", gt=0.0)
+    ollama_model: str = Field(default="qwen3.5:4b", alias="OLLAMA_MODEL")
+    ollama_timeout_seconds: float = Field(default=10.0, alias="OLLAMA_TIMEOUT_SECONDS", gt=0.0)
+    ollama_agent_timeout_seconds: float = Field(
+        default=25.0, alias="OLLAMA_AGENT_TIMEOUT_SECONDS", gt=0.0
+    )
 
     anomaly_alpha: float = Field(default=0.01, alias="ANOMALY_ALPHA", gt=0.0, lt=1.0)
     safety_confidence_clamp: float = Field(

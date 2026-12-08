@@ -289,3 +289,37 @@ def test_evaluation_returns_404_when_missing(tmp_path: Path) -> None:
         assert res.status_code == 404
         assert res.json()["code"] == "EVAL_REPORT_NOT_FOUND"
         assert "backend.ml.evaluate" in str(res.json()["detail"])
+
+
+def test_agents_crew_spec_and_advisor_metadata(api_client: TestClient) -> None:
+    res = api_client.get("/api/agents")
+    assert res.status_code == 200
+    body = res.json()
+    assert body["crew_name"] == "LogPulse Predictive Incident Intelligence Crew"
+    assert "CrewAI-style" in body["agent_style"]
+    assert len(body["agents"]) == 6
+    assert len(body["validation_layers"]) == 4
+    assert "ollama_model" in body["llm_runtime"]
+    for agent in body["agents"]:
+        assert agent["role"]
+        assert agent["goal"]
+        assert agent["backstory"]
+        assert agent["system_prompt"]
+        assert len(agent["tools"]) >= 4
+        assert len(agent["evidence_contract"]) >= 2
+        assert len(agent["validation_protocol"]) >= 2
+
+    # Verify enriched trace fields in snapshot and role/validation metadata in advisor response
+    snap = api_client.get("/api/cases/scenario_db_pool_cascade/snapshot?window=24").json()
+    assert len(snap["agent_trace"]) == 6
+    assert all(step["role"] and step["llm_used"] and len(step["validation_checks"]) >= 1 for step in snap["agent_trace"])
+
+    adv = api_client.post(
+        "/api/cases/scenario_db_pool_cascade/advisor/query",
+        json={"question": "Which fix is safest and why?", "window_index": 24},
+    ).json()
+    assert adv["agent_role"] == "Principal Incident Remediation & Natural-Language SRE Advisor"
+    assert adv["system_prompt_id"] == "advisor_agent_v2"
+    assert adv["llm_model"] == "deterministic_offline_synthesizer"
+    assert "0 future-window leakage" in adv["validation_summary"]
+

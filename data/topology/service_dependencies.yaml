@@ -249,3 +249,84 @@ services:
     upstream: []
     downstream:
       - bgl-ras-mmcs
+
+  # AIOpsArena Online Boutique Microservices (dynamic trace.csv edges remain primary)
+  redis-cart:
+    environment: prod-k8s-boutique
+    version: v7.0.15-alpine
+    tier: 0
+    max_latency_sla_ms: 25
+    upstream: []
+    downstream: []
+
+  frontend:
+    environment: prod-k8s-boutique
+    version: v0.8.1-boutique
+    tier: 1
+    max_latency_sla_ms: 250
+    upstream: []
+    downstream: []
+
+  checkoutservice:
+    environment: prod-k8s-boutique
+    version: v0.8.1-boutique
+    tier: 1
+    max_latency_sla_ms: 300
+    upstream: []
+    downstream: []
+
+  paymentservice:
+    environment: prod-k8s-boutique
+    version: v0.8.1-boutique
+    tier: 1
+    max_latency_sla_ms: 200
+    upstream: []
+    downstream: []
+
+  cartservice:
+    environment: prod-k8s-boutique
+    version: v0.8.1-boutique
+    tier: 1
+    max_latency_sla_ms: 150
+    upstream: []
+    downstream: []
+
+  currencyservice:
+    environment: prod-k8s-boutique
+    version: v0.8.1-boutique
+    tier: 2
+    max_latency_sla_ms: 120
+    upstream: []
+    downstream: []
+
+  emailservice:
+    environment: prod-k8s-boutique
+    version: v0.8.1-boutique
+    tier: 2
+    max_latency_sla_ms: 400
+    upstream: []
+    downstream: []
+
+  productcatalogservice:
+    environment: prod-k8s-boutique
+    version: v0.8.1-boutique
+    tier: 2
+    max_latency_sla_ms: 150
+    upstream: []
+    downstream: []
+
+  recommendationservice:
+    environment: prod-k8s-boutique
+    version: v0.8.1-boutique
+    tier: 2
+    max_latency_sla_ms: 200
+    upstream: []
+    downstream: []
+
+  shippingservice:
+    environment: prod-k8s-boutique
+    version: v0.8.1-boutique
+    tier: 2
+    max_latency_sla_ms: 180
+    upstream: []
+    downstream: []

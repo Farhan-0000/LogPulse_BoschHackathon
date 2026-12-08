@@ -16,7 +16,7 @@ import { Box, Chip, Paper, Stack, Typography, useTheme } from "@mui/material";
 import type { CorrelationResult, ServiceNodeHealth } from "../types/api";
 
 const NODE_WIDTH = 200;
-const NODE_HEIGHT = 86;
+const NODE_HEIGHT = 104;
 
 type ServiceNodeData = {
   health: ServiceNodeHealth;
@@ -81,6 +81,16 @@ function ServiceCardNode({ data }: NodeProps<Node<ServiceNodeData>>) {
             <Chip size="small" label="SILENT" color="error" variant="outlined" sx={{ height: 18, fontSize: "0.64rem" }} />
           )}
         </Stack>
+
+        <Typography
+          variant="caption"
+          color="text.secondary"
+          noWrap
+          title={`${h.environment} · ${h.version}`}
+          sx={{ fontSize: "0.7rem", opacity: 0.85 }}
+        >
+          {h.environment} · {h.version}
+        </Typography>
 
         <Typography variant="caption" color="text.secondary" noWrap>
           Err {(h.error_rate * 100).toFixed(1)}%
@@ -177,9 +187,14 @@ export function CausalGraph({ correlation }: CausalGraphProps) {
       <Stack direction="row" justifyContent="space-between" alignItems="center" sx={{ mb: 1.5 }}>
         <Box>
           <Typography variant="h6">Service Impact & Root-Cause Graph</Typography>
-          <Typography variant="caption" color="text.secondary">
+          <Typography variant="caption" color="text.secondary" sx={{ display: "block" }}>
             {correlation?.summary || "Auto-laid-out causal propagation graph (dependency → caller)."}
           </Typography>
+          {correlation && correlation.propagation_path.length > 1 && (
+            <Typography variant="caption" color="error.main" sx={{ display: "block", fontWeight: 600, mt: 0.25 }}>
+              Propagation: {correlation.propagation_path.join(" → ")}
+            </Typography>
+          )}
         </Box>
         {correlation?.root_cause_service && (
           <Chip

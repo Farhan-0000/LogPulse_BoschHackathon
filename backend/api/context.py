@@ -13,6 +13,7 @@ from typing import Any
 import httpx
 import pandas as pd
 
+from backend.agents.crew_runner import AgenticCrewRunner
 from backend.agents.graph import LogPulseOrchestrator
 from backend.agents.predictor import verify_model_checksum
 from backend.config import Settings, get_settings
@@ -97,6 +98,7 @@ class AppContext:
             processed_dir=self.processed_dir,
             telemetry=self.telemetry,
         )
+        self.crew_runner = AgenticCrewRunner(self.orchestrator)
 
         # Runtime-configurable flags (thread-safe; never mutate frozen Settings)
         self._lock = threading.Lock()

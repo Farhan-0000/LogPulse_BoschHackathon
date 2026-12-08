@@ -103,6 +103,7 @@ class SafetyValidator:
         fallback_log_ids: Iterable[str] = (),
         confidence_clamp: float | None = None,
         restart_cooldown_minutes: int | None = None,
+        record_execution: bool = True,
     ) -> tuple[list[RemediationAction], dict[str, int]]:
         """Validate, verify citations, and clamp/block actions deterministically."""
         clamp_thr = (
@@ -182,7 +183,7 @@ class SafetyValidator:
                             f"restart cooldown active on '{act.target_service}' "
                             f"({elapsed}m < {cooldown_min}m anti-flapping window)"
                         )
-                    elif status == "APPROVED":
+                    elif status == "APPROVED" and record_execution:
                         self._restart_history[cooldown_key] = window_index
 
             if status == "APPROVED":

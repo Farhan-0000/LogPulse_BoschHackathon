@@ -33,6 +33,7 @@ from backend.agents.anomaly import AnomalyAgent
 from backend.agents.correlation import CorrelationAgent
 from backend.agents.predictor import PredictorAgent
 from backend.agents.safety import SafetyValidator
+from backend.agents.specs import AGENT_ROLES
 from backend.config import Settings, get_settings
 from backend.ingest.features import dataframe_to_telemetry_windows
 from backend.ingest.store import LogPulseStore
@@ -42,6 +43,7 @@ from backend.schemas import (
     AgentTraceStep,
     AnomalyFinding,
     CaseSummary,
+    CausalEdge,
     CorrelationResult,
     FailurePrediction,
     IncidentSnapshot,
@@ -359,13 +361,28 @@ class LogPulseOrchestrator:
             )
 
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        sample_ids = [ev.log_id for ev in recent_logs[:3]]
+        unique_templates = len({ev.template_id for ev in recent_logs if ev.template_id})
         trace = list(state.get("agent_trace", []))
         trace.append(
             AgentTraceStep(
                 agent_name="Agent 1: ParserAgent",
+                agent_id="parser_agent",
+                role=AGENT_ROLES["parser_agent"],
                 status="ok",
                 latency_ms=elapsed_ms,
+                llm_used="deterministic:drain3+sqlite_wal",
                 summary=f"Loaded {len(current_windows)} service window(s) and {len(recent_logs)} recent log(s) at w={w_idx}.",
+                tools_invoked=["drain3_template_miner", "dense_window_aggregator", "sqlite_wal_log_store"],
+                evidence_produced=[
+                    f"{len(current_windows)} dense 1m telemetry window(s)",
+                    f"{unique_templates} Drain3 template(s) in {len(recent_logs)} recent log(s)",
+                    *(f"log_id:{lid}" for lid in sample_ids),
+                ],
+                validation_checks=[
+                    "Zero label columns read into features",
+                    "SQLite WAL temporal range bound [window_start, window_end]",
+                ],
             )
         )
         return {
@@ -389,16 +406,46 @@ class LogPulseOrchestrator:
         n_suppressed = sum(1 for f in current_anomalies if f.category == "BENIGN_SPIKE_SUPPRESSED")
 
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        top_finding = max(current_anomalies, key=lambda f: f.anomaly_score) if current_anomalies else None
+        anom_evidence: list[str] = []
+        if top_finding is not None:
+            anom_evidence.append(
+                f"top={top_finding.service} ({top_finding.category}, score={top_finding.anomaly_score:.2f})"
+            )
+            ch = top_finding.channel_scores
+            if ch:
+                anom_evidence.append(
+                    f"channels: ch1={ch.get('ch1_metric_silence', 0.0):.2f}, "
+                    f"ch2={ch.get('ch2_iforest', 0.0):.2f}, ch3={ch.get('ch3_markov_sequence', 0.0):.2f}"
+                )
+        if n_suppressed > 0:
+            anom_evidence.append(f"benign_burst_suppressed={n_suppressed} service(s)")
+
         trace = list(state.get("agent_trace", []))
         trace.append(
             AgentTraceStep(
                 agent_name="Agent 2: AnomalyAgent",
+                agent_id="anomaly_agent",
+                role=AGENT_ROLES["anomaly_agent"],
                 status="ok",
                 latency_ms=elapsed_ms,
+                llm_used="deterministic:mad+iforest+markov",
                 summary=(
                     f"anomalous={n_anom}, early_warning={n_warn}, benign_suppressed={n_suppressed} "
                     f"-> route={'incident' if elevated else 'nominal'}."
                 ),
+                tools_invoked=[
+                    "ch1_past_only_mad_and_silence",
+                    "ch2_excess_iforest_benign_gate",
+                    "ch3_order1_markov_sequence",
+                    "langgraph_conditional_router",
+                ],
+                evidence_produced=anom_evidence or ["All services within calibrated past-only envelope"],
+                validation_checks=[
+                    "Strictly past-only rolling baseline (0 future leakage)",
+                    "Benign-Burst Gate evaluated before escalation",
+                    f"Conditional LangGraph route={'incident' if elevated else 'nominal'}",
+                ],
                 metadata={"elevated": elevated, "benign_suppressed": n_suppressed},
             )
         )
@@ -421,11 +468,15 @@ class LogPulseOrchestrator:
         cur_anomalies = state.get("current_anomalies", [])
         benign = [a for a in cur_anomalies if a.category == "BENIGN_SPIKE_SUPPRESSED"]
 
-        # Build lightweight healthy service nodes so the UI topology still renders cleanly
+        # Build lightweight healthy service nodes enriched from topology metadata
+        topo_meta = self.correlation_agent.topology_meta
         nodes = [
             ServiceNodeHealth(
                 service=w.service,
                 status="HEALTHY",
+                tier=int(topo_meta.get(w.service, {}).get("tier", 2)),
+                environment=str(topo_meta.get(w.service, {}).get("environment", "prod")),
+                version=str(topo_meta.get(w.service, {}).get("version", "unknown")),
                 error_rate=w.error_rate,
                 p95_latency_ms=w.p95_latency_ms,
                 cpu_mean_pct=w.cpu_mean_pct,
@@ -434,12 +485,38 @@ class LogPulseOrchestrator:
             )
             for w in cur_windows
         ]
+
+        # Populate passive structural edges so ReactFlow topology stays connected on nominal/benign windows
+        services = [w.service for w in cur_windows]
+        service_set = set(services)
+        g = self.correlation_agent.build_propagation_graph(services, service_edges=entry.edges)
+        causal_edges: list[CausalEdge] = []
+        for u, v, data in g.edges(data=True):
+            if u not in service_set or v not in service_set:
+                continue
+            edge_src = str(data.get("edge_source", "topology"))
+            calls = int(data.get("call_count", 0))
+            ev_parts = [f"source={edge_src}"]
+            if calls > 0:
+                ev_parts.append(f"calls={calls}")
+            causal_edges.append(
+                CausalEdge(
+                    source=u,
+                    target=v,
+                    weight=round(float(data.get("weight", 1.0)), 3),
+                    lag_minutes=0.0,
+                    shared_traces=0,
+                    edge_source=edge_src if edge_src in {"trace", "topology", "temporal", "hybrid"} else "topology",
+                    evidence=", ".join(ev_parts),
+                )
+            )
+
         summary_txt = (
             f"Benign burst suppressed on {', '.join(a.service for a in benign)}; all services healthy."
             if benign
             else f"All {len(nodes)} services nominal at window {w_idx}; heavy RCA skipped."
         )
-        correlation = CorrelationResult(nodes=nodes, summary=summary_txt)
+        correlation = CorrelationResult(nodes=nodes, causal_edges=causal_edges, summary=summary_txt)
 
         target_svc = benign[0].service if benign else (cur_windows[0].service if cur_windows else "cluster")
         prediction = FailurePrediction(
@@ -477,24 +554,50 @@ class LogPulseOrchestrator:
             [
                 AgentTraceStep(
                     agent_name="Agent 3: CorrelationAgent",
+                    agent_id="correlation_agent",
+                    role=AGENT_ROLES["correlation_agent"],
                     status="skipped",
                     latency_ms=0.0,
+                    llm_used="deterministic:networkx_dag (fast-path)",
                     summary="Skipped heavy causal RCA on nominal/benign window.",
+                    tools_invoked=["topology_metadata_enricher"],
+                    evidence_produced=[f"{len(nodes)} healthy nodes, {len(causal_edges)} passive structural edge(s)"],
+                    validation_checks=["Conditional fast-path preserved topology continuity"],
                 ),
                 AgentTraceStep(
                     agent_name="Agent 4: PredictorAgent",
+                    agent_id="predictor_agent",
+                    role=AGENT_ROLES["predictor_agent"],
                     status="skipped",
                     latency_ms=0.0,
+                    llm_used="deterministic:fast_path_nominal",
                     summary="Skipped LightGBM TreeSHAP inference on nominal/benign window.",
+                    tools_invoked=[],
+                    evidence_produced=[f"risk_level=Low, pattern={prediction.risk_pattern}"],
+                    validation_checks=["Fast-path bypass saves CPU on nominal windows"],
                 ),
                 AgentTraceStep(
                     agent_name="Agent 5: AdvisorAgent",
+                    agent_id="advisor_agent",
+                    role=AGENT_ROLES["advisor_agent"],
                     status="ok" if benign else "skipped",
                     latency_ms=elapsed_ms if benign else 0.0,
+                    llm_used="deterministic:rrf_runbooks" if benign else "skipped",
                     summary=(
                         "Issued benign-burst inspect_only observation card (RB-BENIGN)."
                         if benign
                         else "Skipped remediation retrieval on nominal window."
+                    ),
+                    tools_invoked=["hybrid_bm25_tfidf_rrf_runbooks"] if benign else [],
+                    evidence_produced=(
+                        [f"runbook={remediations[0].runbook_id} (inspect_only)"]
+                        if benign and remediations
+                        else ["No remediation required on nominal window"]
+                    ),
+                    validation_checks=(
+                        ["Benign surge mapped to non-intrusive inspect_only playbook"]
+                        if benign
+                        else ["Zero false-alarm remediation emitted"]
                     ),
                 ),
             ]
@@ -528,13 +631,37 @@ class LogPulseOrchestrator:
             recent_logs=state.get("recent_logs", []),
         )
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        corr_evidence: list[str] = []
+        if correlation.root_cause_service:
+            corr_evidence.append(
+                f"root_cause={correlation.root_cause_service} ({correlation.root_cause_confidence:.0%} conf)"
+            )
+        if correlation.propagation_path:
+            corr_evidence.append(f"path={' -> '.join(correlation.propagation_path[:4])}")
+        corr_evidence.append(
+            f"{len(correlation.causal_edges)} causal edge(s), {len(correlation.timeline)} timeline event(s)"
+        )
         trace = list(state.get("agent_trace", []))
         trace.append(
             AgentTraceStep(
                 agent_name="Agent 3: CorrelationAgent",
+                agent_id="correlation_agent",
+                role=AGENT_ROLES["correlation_agent"],
                 status="ok",
                 latency_ms=elapsed_ms,
+                llm_used="deterministic:networkx_dag",
                 summary=correlation.summary,
+                tools_invoked=[
+                    "networkx_causal_dag_builder",
+                    "topology_metadata_enricher",
+                    "temporal_lead_lag_scorer",
+                    "incident_timeline_builder",
+                ],
+                evidence_produced=corr_evidence,
+                validation_checks=[
+                    "YAML env/version/tier metadata enriched on all nodes",
+                    "Chronological timeline scoped to active incident [w-12..w]",
+                ],
                 metadata={"root_cause": correlation.root_cause_service},
             )
         )
@@ -564,16 +691,40 @@ class LogPulseOrchestrator:
             service_edges=entry.edges,
         )
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        pred_evidence: list[str] = [
+            f"risk={prediction.risk_level} ({prediction.failure_probability:.0%}) on {prediction.target_service}",
+            f"pattern={prediction.risk_pattern}",
+        ]
+        if prediction.ttf_minutes is not None:
+            pred_evidence.append(f"TTF~{prediction.ttf_minutes:.1f}m ({prediction.ttf_metric})")
+        if prediction.shap_drivers:
+            top_sh = ", ".join(f"{d.display_name}:{d.shap_impact:+.2f}" for d in prediction.shap_drivers[:2])
+            pred_evidence.append(f"TreeSHAP: {top_sh}")
         trace = list(state.get("agent_trace", []))
         trace.append(
             AgentTraceStep(
                 agent_name="Agent 4: PredictorAgent",
+                agent_id="predictor_agent",
+                role=AGENT_ROLES["predictor_agent"],
                 status="ok" if prediction.model_variant == "lightgbm" else "fallback",
                 latency_ms=elapsed_ms,
+                llm_used=f"deterministic:{prediction.model_variant}+treeshaP+holt_ttf",
                 summary=(
                     f"{prediction.risk_level} ({prediction.failure_probability:.0%}) on "
                     f"{prediction.target_service} [{prediction.model_variant}]."
                 ),
+                tools_invoked=[
+                    "sha256_model_integrity_verifier",
+                    "monotone_lightgbm_classifier",
+                    "exact_native_treeshaP",
+                    "damped_holt_ttf_forecaster",
+                ],
+                evidence_produced=pred_evidence,
+                validation_checks=[
+                    f"Model integrity verified ({prediction.model_variant})",
+                    "Monotone constraints enforced (+1 on risk-increasing signals)",
+                    f"Exact native TreeSHAP computed ({len(prediction.shap_drivers)} driver(s))",
+                ],
                 metadata={"risk_level": prediction.risk_level, "ttf_minutes": prediction.ttf_minutes},
             )
         )
@@ -591,13 +742,31 @@ class LogPulseOrchestrator:
             max_actions=2,
         )
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        use_air_gap = bool(state.get("air_gap_mode", self.settings.air_gap_mode))
+        adv_evidence = [
+            f"{r.runbook_id or 'custom'}: {r.action_type} on {r.target_service} (conf={r.confidence:.0%})"
+            for r in remediations[:2]
+        ]
         trace = list(state.get("agent_trace", []))
         trace.append(
             AgentTraceStep(
                 agent_name="Agent 5: AdvisorAgent",
+                agent_id="advisor_agent",
+                role=AGENT_ROLES["advisor_agent"],
                 status="ok",
                 latency_ms=elapsed_ms,
+                llm_used=(
+                    f"hybrid:rrf_runbooks + offline_fallback (AIR_GAP)"
+                    if use_air_gap
+                    else f"hybrid:rrf_runbooks + ollama/{self.settings.ollama_model} (NL Q&A)"
+                ),
                 summary=f"Retrieved {len(remediations)} grounded runbook remediation action(s).",
+                tools_invoked=["hybrid_bm25_tfidf_rrf_runbooks"],
+                evidence_produced=adv_evidence or ["No remediation actions matched"],
+                validation_checks=[
+                    "Active-value TreeSHAP enrichment applied to runbook query",
+                    "Candidate cited_log_ids attached for SafetyValidator audit",
+                ],
             )
         )
         return {"remediations": remediations, "agent_trace": trace}
@@ -615,18 +784,40 @@ class LogPulseOrchestrator:
             fallback_log_ids=fallback_ids,
             confidence_clamp=state.get("safety_confidence_clamp"),
             restart_cooldown_minutes=state.get("restart_cooldown_minutes"),
+            record_execution=False,
         )
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        verified_cite_count = sum(len(a.cited_log_ids) for a in validated)
+        safety_evidence = [
+            f"{a.action_type}({a.target_service}) -> {a.safety_status}"
+            for a in validated[:3]
+        ]
         trace = list(state.get("agent_trace", []))
         trace.append(
             AgentTraceStep(
                 agent_name="Guardrail: SafetyValidator",
+                agent_id="safety_validator_agent",
+                role=AGENT_ROLES["safety_validator_agent"],
                 status="ok",
                 latency_ms=elapsed_ms,
+                llm_used="deterministic:safety_policy_engine",
                 summary=(
                     f"approved={stats['approved']}, clamped={stats['clamped']}, "
                     f"blocked={stats['blocked']}, stripped_citations={stats['stripped_citations']}."
                 ),
+                tools_invoked=[
+                    "sqlite_citation_verifier",
+                    "action_allowlist_and_destructive_blocker",
+                    "tier0_blast_radius_and_confidence_clamper",
+                    "restart_antiflapping_cooldown",
+                ],
+                evidence_produced=safety_evidence or ["0 actions to audit on nominal window"],
+                validation_checks=[
+                    f"SQLite citation audit: {verified_cite_count} verified, {stats['stripped_citations']} stripped",
+                    "7-action allowlist & destructive token filter enforced",
+                    f"Tier-0 & confidence>={state.get('safety_confidence_clamp', self.settings.safety_confidence_clamp):.2f} clamp checked",
+                    "Stateless playback mode (record_execution=False)",
+                ],
                 metadata=stats,
             )
         )

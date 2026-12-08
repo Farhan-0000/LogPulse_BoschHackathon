@@ -31,7 +31,7 @@ runbooks:
       - RSS creep
       - mem_mean_pct
     action_type: graceful_restart
-    command_hint: "drain-worker --grace-period=45s && systemctl reload-or-restart telemetry-ingest"
+    command_hint: "drain-worker --grace-period=45s && systemctl reload-or-restart <target_service>"
     expected_impact: "Drains in-flight worker tasks before Linux OOM-killer terminates the process abruptly; reclaims leaked RSS memory cleanly."
     estimated_recovery_min: 4
     base_confidence: 0.86

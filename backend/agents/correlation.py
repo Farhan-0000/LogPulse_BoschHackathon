@@ -390,16 +390,45 @@ class CorrelationAgent:
                         )
                     )
 
-        # Build chronological TimelineEvent list from anomalous/early-warning findings
+        # Build chronological TimelineEvent list focused on active incident window
         win_ts_map: dict[int, datetime] = {}
         for r in hist_win[["window_index", "window_start"]].drop_duplicates().itertuples(index=False):
             win_ts_map[int(r.window_index)] = pd.Timestamp(r.window_start).to_pydatetime()
 
+        if confirmed_recent:
+            timeline_start = max(0, current_window_index - 12)
+            min_active_onset = min(
+                (first_onset.get(s, current_window_index) for s in active_anomalous),
+                default=timeline_start,
+            )
+            precursor_floor = max(timeline_start, min_active_onset - 2)
+            timeline_candidates = [
+                f
+                for f in recent_findings
+                if f.window_index >= timeline_start
+                and (
+                    f.is_anomalous
+                    or (f.early_warning and f.service in active_anomalous and f.window_index >= precursor_floor)
+                )
+            ]
+        else:
+            timeline_candidates = [
+                f
+                for f in recent_findings
+                if f.is_anomalous or f.early_warning or f.category == "BENIGN_SPIKE_SUPPRESSED"
+            ]
+
         timeline: list[TimelineEvent] = []
         seen_svc_cat: set[tuple[str, str]] = set()
-        for f in sorted(recent_findings, key=lambda x: (x.window_index, -x.anomaly_score)):
-            if not (f.is_anomalous or f.early_warning or f.category == "BENIGN_SPIKE_SUPPRESSED"):
-                continue
+        for f in sorted(
+            timeline_candidates,
+            key=lambda x: (
+                x.window_index,
+                0 if x.is_anomalous else 1,
+                0 if x.service in active_anomalous else 1,
+                -x.anomaly_score,
+            ),
+        ):
             key = (f.service, f.category)
             if key in seen_svc_cat and f.window_index != current_window_index:
                 continue

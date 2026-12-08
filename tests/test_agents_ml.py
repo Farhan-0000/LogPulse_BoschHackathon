@@ -289,3 +289,24 @@ def test_ml_smoke_pipeline_end_to_end(tmp_path: Path) -> None:
         assert key in real_bench, f"Missing `{key}` in Table 1 real_held_out_benchmarks"
     assert "scenario_controlled_ablation" in eval_rep.ablation_summary
     assert all(eval_rep.ablation_summary["sha256_verification"].values())
+
+
+def test_monotone_constraints_prevent_silent_mins_zero_positive_shap() -> None:
+    from backend.agents.graph import LogPulseOrchestrator
+    from backend.agents.predictor import FEATURE_NAMES, MONOTONE_CONSTRAINTS
+
+    assert len(MONOTONE_CONSTRAINTS) == len(FEATURE_NAMES)
+    assert MONOTONE_CONSTRAINTS[FEATURE_NAMES.index("consecutive_silent_mins")] == 1
+    assert MONOTONE_CONSTRAINTS[FEATURE_NAMES.index("heartbeat_missing")] == 1
+
+    cfg = get_settings()
+    if not cfg.db_path.exists() or not (cfg.models_dir / "predictor_lgbm.joblib").exists():
+        pytest.skip("Run full ingest & train first")
+
+    orch = LogPulseOrchestrator(settings=cfg)
+    for cid, w in (("scenario_db_pool_cascade", 18), ("aiops_single_case1", 543)):
+        snap = orch.run_window(cid, window_index=w, air_gap_mode=True)
+        assert snap.prediction is not None
+        for drv in snap.prediction.shap_drivers:
+            if drv.feature == "consecutive_silent_mins" and (drv.value is None or drv.value <= 0.0):
+                assert drv.shap_impact <= 0.0, f"{cid} W{w} had positive SHAP for silent_mins=0: {drv}"

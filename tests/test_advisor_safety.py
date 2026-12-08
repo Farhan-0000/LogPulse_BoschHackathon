@@ -270,3 +270,209 @@ def test_advisor_agent_mocked_ollama_and_offline_fallback(monkeypatch: pytest.Mo
     res_fb = orch.answer_advisor_query(req, air_gap_mode=False)
     assert res_fb.advisor_source == "offline_synthesizer"
     assert len(res_fb.cited_log_ids) > 0
+
+
+def test_advisor_starter_prompt_routing_and_no_future_log_leakage() -> None:
+    cfg = get_settings()
+    if not cfg.db_path.exists():
+        pytest.skip("Run Phase 1 full ingest first")
+
+    orch = LogPulseOrchestrator(settings=cfg)
+
+    # 1. "Which fix is safest and why?" -> Remediation + Safety Gate Note (NOT Root Cause Isolation)
+    req_fix = AdvisorQueryRequest(
+        case_id="scenario_db_pool_cascade",
+        window_index=24,
+        question="Which fix is safest and why?",
+    )
+    res_fix = orch.answer_advisor_query(req_fix, air_gap_mode=True)
+    assert "Recommended Action" in res_fix.answer
+    assert "Safety Gate Note" in res_fix.answer
+    assert "Root Cause Isolation" not in res_fix.answer
+
+    # 2. "What's wrong with these logs?" -> Executive summary (NOT raw SQLite Log Inspection)
+    req_overview = AdvisorQueryRequest(
+        case_id="scenario_db_pool_cascade",
+        window_index=24,
+        question="What's wrong with these logs?",
+    )
+    res_overview = orch.answer_advisor_query(req_overview, air_gap_mode=True)
+    assert "Incident Risk Summary" in res_overview.answer
+    assert "Top Action" in res_overview.answer
+    assert "SQLite Log Inspection" not in res_overview.answer
+
+    # 3. No future-log leakage at early-warning W18 of scenario_db_pool_cascade
+    snap_w18 = orch.run_window("scenario_db_pool_cascade", window_index=18, air_gap_mode=True)
+    assert snap_w18.window_end is not None
+
+    req_w18 = AdvisorQueryRequest(
+        case_id="scenario_db_pool_cascade",
+        window_index=18,
+        question="Show recent fatal timeout errors",
+    )
+    res_w18 = orch.answer_advisor_query(req_w18, air_gap_mode=True)
+    assert "SQLite Log Inspection" in res_w18.answer
+    assert "req-db-29" not in res_w18.answer
+    assert len(res_w18.cited_log_ids) > 0
+    cited_events = orch.store.get_logs_by_ids("scenario_db_pool_cascade", res_w18.cited_log_ids)
+    assert len(cited_events) == len(res_w18.cited_log_ids)
+    for ev in cited_events:
+        assert ev.timestamp <= snap_w18.window_end
+
+
+def test_monotone_shap_risk_patterns_and_runbook_matching() -> None:
+    from backend.schemas import AnomalyFinding, CorrelationResult, FailurePrediction
+
+    cfg = get_settings()
+    index = HybridRunbookIndex(cfg.runbooks_v2_path)
+    mem_rb = index.get_by_prefix("RB-MEM-OOM")
+    assert mem_rb is not None
+    assert "<target_service>" in str(mem_rb.get("command_hint", ""))
+    assert "telemetry-ingest" not in str(mem_rb.get("command_hint", ""))
+
+    # Verify RB-MEM-OOM-02 dynamically substitutes <target_service> for any service
+    adv = AdvisorAgent(settings=cfg, runbook_index=index)
+    mock_finding = AnomalyFinding(
+        window_index=20,
+        service="custom-worker-svc",
+        anomaly_score=0.95,
+        is_anomalous=True,
+        category="ERROR_SPIKE",
+        summary="Monotonic heap allocation RSS creep OOM pressure",
+    )
+    mock_corr = CorrelationResult(
+        root_cause_service="custom-worker-svc",
+        root_cause_confidence=0.92,
+        affected_services=["custom-worker-svc"],
+        summary="Memory leak on custom-worker-svc",
+    )
+    mock_pred = FailurePrediction(
+        incident_id="test-oom",
+        target_service="custom-worker-svc",
+        failure_probability=0.95,
+        risk_level="High",
+        risk_pattern="memory_leak_oom",
+    )
+    mock_acts = adv.recommend("test_case", 20, [mock_finding], mock_corr, mock_pred, max_actions=2)
+    assert mock_acts[0].runbook_id == "RB-MEM-OOM-02"
+    assert "custom-worker-svc" in mock_acts[0].command_hint
+    assert "telemetry-ingest" not in mock_acts[0].command_hint
+
+    if not cfg.db_path.exists():
+        pytest.skip("Run Phase 1 full ingest first")
+
+    orch = LogPulseOrchestrator(settings=cfg)
+
+    # 1. aiops_single_case1 W543: LATENCY_SPIKE -> latency_saturation, RB-LATENCY-CB-05/RB-NET-LOSS-07, no silent_mins=0 positive SHAP
+    s_c1 = orch.run_window("aiops_single_case1", window_index=543, air_gap_mode=True)
+    assert s_c1.prediction is not None
+    assert s_c1.prediction.risk_pattern == "latency_saturation"
+    for drv in s_c1.prediction.shap_drivers:
+        if drv.feature == "consecutive_silent_mins" and (drv.value is None or drv.value <= 0):
+            assert drv.shap_impact <= 0.0
+    assert len(s_c1.remediations) >= 1
+    assert s_c1.remediations[0].runbook_id in {"RB-LATENCY-CB-05", "RB-NET-LOSS-07"}
+    assert s_c1.remediations[0].runbook_id != "RB-POD-SILENCE-06"
+
+    # 2. aiops_single_case2 W172: High/Medium risk must never report risk_pattern="nominal"
+    s_c2 = orch.run_window("aiops_single_case2", window_index=172, air_gap_mode=True)
+    assert s_c2.prediction is not None
+    if s_c2.prediction.risk_level in {"High", "Medium"}:
+        assert s_c2.prediction.risk_pattern != "nominal"
+
+    # 3. scenario_gateway_cache_latency W23 on redis-session-cache: not memory_leak_oom
+    s_gw = orch.run_window("scenario_gateway_cache_latency", window_index=23, air_gap_mode=True)
+    assert s_gw.prediction is not None
+    assert s_gw.prediction.risk_pattern != "memory_leak_oom"
+    assert s_gw.remediations[0].runbook_id == "RB-LATENCY-CB-05"
+
+
+def test_topology_enrichment_aiops_and_nominal_fast_path() -> None:
+    cfg = get_settings()
+    if not cfg.db_path.exists():
+        pytest.skip("Run Phase 1 full ingest first")
+
+    orch = LogPulseOrchestrator(settings=cfg)
+
+    # 1. Nominal window (W2 of scenario_db_pool_cascade) preserves topology metadata + structural edges
+    s_nom = orch.run_window("scenario_db_pool_cascade", window_index=2, air_gap_mode=True)
+    node_map = {n.service: n for n in s_nom.correlation.nodes}
+    assert node_map["postgres-state-db"].tier == 0
+    assert node_map["postgres-state-db"].environment == "prod-in-south"
+    assert node_map["postgres-state-db"].version != "unknown"
+    assert len(s_nom.correlation.causal_edges) >= 3
+
+    # 2. Benign burst (W16 of scenario_benign_batch_burst) keeps enriched nodes + structural edges
+    s_ben = orch.run_window("scenario_benign_batch_burst", window_index=16, air_gap_mode=True)
+    assert len(s_ben.correlation.causal_edges) >= 1
+    assert all(n.version != "unknown" for n in s_ben.correlation.nodes)
+
+    # 3. AIOpsArena Online Boutique metadata (nominal + incident windows)
+    s_aiops = orch.run_window("aiops_single_case1", window_index=543, air_gap_mode=True)
+    aiops_nodes = {n.service: n for n in s_aiops.correlation.nodes}
+    assert aiops_nodes["frontend"].environment == "prod-k8s-boutique"
+    assert aiops_nodes["frontend"].tier == 1
+    assert aiops_nodes["frontend"].version != "unknown"
+    assert aiops_nodes["currencyservice"].tier == 2
+    assert len(s_aiops.correlation.causal_edges) >= 1
+
+    # Also check a nominal AIOpsArena window keeps edges + metadata
+    s_aiops_nom = orch.run_window("aiops_single_case1", window_index=5, air_gap_mode=True)
+    assert len(s_aiops_nom.correlation.causal_edges) >= 1
+    assert all(n.environment == "prod-k8s-boutique" for n in s_aiops_nom.correlation.nodes)
+
+
+def test_readonly_snapshot_playback_is_stateless_for_restart_cooldown() -> None:
+    cfg = get_settings()
+    if not cfg.db_path.exists():
+        pytest.skip("Run Phase 1 full ingest first")
+
+    orch = LogPulseOrchestrator(settings=cfg)
+    # Scrubbing W16 -> W21 -> W25 on scenario_memory_leak_oom must NOT mutate restart cooldown state
+    orch.run_window("scenario_memory_leak_oom", window_index=16, air_gap_mode=True)
+    s21 = orch.run_window("scenario_memory_leak_oom", window_index=21, air_gap_mode=True)
+    s25 = orch.run_window("scenario_memory_leak_oom", window_index=25, air_gap_mode=True)
+
+    assert len(s21.remediations) >= 1
+    assert s21.remediations[0].runbook_id == "RB-MEM-OOM-02"
+    assert s21.remediations[0].safety_status == "APPROVED"
+    assert "cooldown active" not in s21.remediations[0].safety_reason.lower()
+
+    assert len(s25.remediations) >= 1
+    assert s25.remediations[0].runbook_id == "RB-MEM-OOM-02"
+    assert s25.remediations[0].safety_status == "APPROVED"
+    assert "cooldown active" not in s25.remediations[0].safety_reason.lower()
+    assert orch.safety_validator._restart_history == {}
+
+
+def test_crew_style_agent_manifests_and_enriched_trace() -> None:
+    from backend.agents.specs import ADVISOR_SYSTEM_PROMPT, build_agent_manifests, VALIDATION_LAYERS
+
+    manifests = build_agent_manifests(ollama_model="qwen2.5:3b", air_gap_mode=False)
+    assert len(manifests) == 6
+    assert len(VALIDATION_LAYERS) == 4
+    for m in manifests:
+        assert m.role
+        assert m.goal
+        assert m.backstory
+        assert "ROLE:" in m.system_prompt
+        assert len(m.tools) >= 4
+        assert len(m.evidence_contract) >= 2
+        assert len(m.validation_protocol) >= 2
+    advisor_m = next(m for m in manifests if m.agent_id == "advisor_agent")
+    assert advisor_m.system_prompt == ADVISOR_SYSTEM_PROMPT
+    assert "qwen2.5:3b" in advisor_m.llm_config.llm_model
+
+    cfg = get_settings()
+    if not cfg.db_path.exists():
+        pytest.skip("Run Phase 1 full ingest first")
+    orch = LogPulseOrchestrator(settings=cfg)
+    snap = orch.run_window("scenario_db_pool_cascade", window_index=24, air_gap_mode=True)
+    assert len(snap.agent_trace) == 6
+    for step in snap.agent_trace:
+        assert step.agent_id
+        assert step.role
+        assert step.llm_used
+        assert len(step.evidence_produced) >= 1
+        assert len(step.validation_checks) >= 1
+

@@ -30,6 +30,7 @@ import {
   YAxis,
 } from "recharts";
 import { useEvaluation, usePatchConfig, useSystemTelemetry } from "../api/client";
+import { AgentCrewPanel } from "../components/AgentCrewPanel";
 import type { AgentTraceStep, BinaryMetricsRow, HealthResponse, RealHoldoutBench } from "../types/api";
 
 interface BenchmarksPageProps {
@@ -465,13 +466,16 @@ export function BenchmarksPage({ health, latestTrace }: BenchmarksPageProps) {
                           : "error"
                   }
                   label={`${step.agent_name.split(":")[0]} · ${step.status === "skipped" ? "skipped" : `${step.latency_ms.toFixed(1)}ms`}`}
-                  title={step.summary}
+                  title={`${step.role ? `${step.role} — ` : ""}${step.summary}`}
                 />
               ))}
             </Stack>
           )}
         </Stack>
       </Paper>
+
+      {/* Section D: Multi-Agent Crew Roles, System Prompts, LLMs, Evidence & Validation */}
+      <AgentCrewPanel latestTrace={latestTrace} />
     </Stack>
   );
 }

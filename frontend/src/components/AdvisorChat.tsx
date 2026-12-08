@@ -59,9 +59,9 @@ export function AdvisorChat({ caseId, windowIndex, onSelectCitedLogIds }: Adviso
         <Stack direction="row" spacing={1} alignItems="center">
           <SmartToyOutlinedIcon color="primary" />
           <Box>
-            <Typography variant="h6">Local Ollama AI Advisor</Typography>
+            <Typography variant="h6">Agent 5: Local Ollama AI Advisor</Typography>
             <Typography variant="caption" color="text.secondary">
-              Grounded in SQLite logs, causal graph, TreeSHAP & runbooks (Window W{windowIndex})
+              Role: Principal Incident Remediation &amp; NL SRE Advisor · Grounded in SQLite, RCA, TreeSHAP &amp; Runbooks (W{windowIndex})
             </Typography>
           </Box>
         </Stack>
@@ -105,11 +105,17 @@ export function AdvisorChat({ caseId, windowIndex, onSelectCitedLogIds }: Adviso
                       color={item.source_tier === "local_ollama" ? "success" : "default"}
                       label={
                         item.source_tier === "local_ollama"
-                          ? `Ollama · ${item.latency_ms.toFixed(0)}ms`
+                          ? `${item.llm_model || "Ollama"} · ${item.latency_ms.toFixed(0)}ms`
                           : `Offline Fallback · ${item.latency_ms.toFixed(0)}ms`
                       }
                     />
                   </Stack>
+
+                  {item.validation_summary && (
+                    <Typography variant="caption" color="success.main" sx={{ fontSize: "0.7rem" }}>
+                      ✓ Validation ({item.system_prompt_id || "advisor_agent_v2"}): {item.validation_summary}
+                    </Typography>
+                  )}
 
                   <Stack direction="row" spacing={0.75} flexWrap="wrap" useFlexGap>
                     {item.tools_used.map((tool) => (

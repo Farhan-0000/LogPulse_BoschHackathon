@@ -174,10 +174,75 @@ export interface RemediationAction {
 
 export interface AgentTraceStep {
   agent_name: string;
+  agent_id?: string;
+  role?: string;
   status: "ok" | "skipped" | "fallback" | "error";
   latency_ms: number;
+  llm_used?: string;
   summary: string;
+  tools_invoked?: string[];
+  evidence_produced?: string[];
+  validation_checks?: string[];
   metadata: Record<string, unknown>;
+}
+
+export interface AgentToolSpec {
+  name: string;
+  kind:
+    | "parser_engine"
+    | "ml_model"
+    | "graph_engine"
+    | "storage_query"
+    | "retrieval_index"
+    | "llm_synthesizer"
+    | "guardrail_rule";
+  description: string;
+  deterministic: boolean;
+}
+
+export interface AgentLLMConfig {
+  execution_mode: "deterministic_tool_agent" | "hybrid_ml_and_llm" | "deterministic_guardrail";
+  llm_model: string;
+  provider: string;
+  temperature: number | null;
+  timeout_seconds: number | null;
+  air_gap_fallback: string;
+  why_this_engine: string;
+}
+
+export interface AgentManifest {
+  agent_id: string;
+  agent_name: string;
+  step_order: number;
+  role: string;
+  goal: string;
+  backstory: string;
+  system_prompt: string;
+  llm_config: AgentLLMConfig;
+  tools: AgentToolSpec[];
+  input_contract: string;
+  output_contract: string;
+  evidence_contract: string[];
+  validation_protocol: string[];
+  delegation_targets: string[];
+}
+
+export interface ValidationLayerSpec {
+  layer: string;
+  scope: string;
+  method: string;
+  acceptance_gate: string;
+  evidence_artifact: string;
+}
+
+export interface AgentCrewSpecResponse {
+  crew_name: string;
+  orchestration_framework: string;
+  agent_style: string;
+  routing_policy: string;
+  llm_runtime: Record<string, unknown>;
+  agents: AgentManifest[];
+  validation_layers: ValidationLayerSpec[];
 }
 
 export interface IncidentSnapshot {
@@ -234,6 +299,10 @@ export interface AdvisorQueryResponse {
   answer: string;
   advisor_source: string;
   source_tier: "local_ollama" | "deterministic_offline";
+  agent_role?: string;
+  system_prompt_id?: string;
+  llm_model?: string;
+  validation_summary?: string;
   cited_log_ids: string[];
   matched_runbooks: string[];
   tools_used: string[];
@@ -341,4 +410,66 @@ export interface RuntimeConfigPatch {
   ollama_model?: string;
   safety_confidence_clamp?: number;
   restart_cooldown_minutes?: number;
+}
+
+export interface ToolCallRecord {
+  tool_name: string;
+  arguments: Record<string, unknown>;
+  source: "llm_requested" | "baseline_safety_net";
+  status: "ok" | "error";
+  latency_ms: number;
+  result_summary: string;
+  result_payload: Record<string, unknown>;
+  emitted_evidence_ids: string[];
+}
+
+export interface AgentInvestigationStep {
+  agent_id: string;
+  agent_name: string;
+  step_order: number;
+  role: string;
+  backstory: string;
+  system_prompt: string;
+  llm_model: string;
+  execution_tier: "local_ollama" | "deterministic_offline" | "deterministic_guardrail";
+  status: "ok" | "fallback" | "degraded" | "error";
+  latency_ms: number;
+  tools_allowed: string[];
+  tool_calls: ToolCallRecord[];
+  summary: string;
+  observed_facts: string[];
+  hypotheses: string[];
+  verified_evidence_ids: string[];
+  stripped_evidence_ids: string[];
+  limitations: string[];
+  confidence: number;
+  handoff_note: string;
+  validation_notes: string[];
+}
+
+export interface CrewValidationSummary {
+  total_evidence_verified: number;
+  hallucinated_evidence_stripped: number;
+  tools_invoked_by_llm: number;
+  tools_filled_by_safety_net: number;
+  agents_executed_with_llm: number;
+  agents_in_fallback_or_degraded: number;
+  safety_approved: number;
+  safety_clamped: number;
+  safety_blocked: number;
+  validation_checks: string[];
+}
+
+export interface CrewInvestigationResponse {
+  case_id: string;
+  window_index: number;
+  question: string;
+  orchestrator: string;
+  llm_model: string;
+  execution_mode: "local_ollama" | "mixed_fallback" | "deterministic_offline";
+  total_latency_ms: number;
+  executive_summary: string;
+  agents: AgentInvestigationStep[];
+  remediations: RemediationAction[];
+  validation_summary: CrewValidationSummary;
 }

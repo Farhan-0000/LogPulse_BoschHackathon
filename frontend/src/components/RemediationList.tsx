@@ -83,6 +83,11 @@ export function RemediationList({ remediations, onInspectLogs }: RemediationList
                   <Typography variant="body2" color="text.secondary">
                     {act.expected_impact || act.explanation}
                   </Typography>
+                  {act.expected_impact && act.explanation && act.explanation !== act.expected_impact && (
+                    <Typography variant="caption" color="text.secondary" sx={{ fontStyle: "italic" }}>
+                      Rationale: {act.explanation}
+                    </Typography>
+                  )}
 
                   <Box
                     sx={{

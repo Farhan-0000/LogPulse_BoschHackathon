@@ -1,4 +1,7 @@
 import {
+  Accordion,
+  AccordionDetails,
+  AccordionSummary,
   Alert,
   Box,
   Button,
@@ -15,13 +18,18 @@ import {
   Typography,
 } from "@mui/material";
 import Grid from "@mui/material/Grid2";
+import ExpandMoreIcon from "@mui/icons-material/ExpandMore";
+import GroupsOutlinedIcon from "@mui/icons-material/GroupsOutlined";
 import PauseIcon from "@mui/icons-material/Pause";
 import PlayArrowIcon from "@mui/icons-material/PlayArrow";
 import SkipNextIcon from "@mui/icons-material/SkipNext";
 import { CausalGraph } from "../components/CausalGraph";
+import { CrewInvestigationPanel } from "../components/CrewInvestigationPanel";
+import { IncidentTimeline } from "../components/IncidentTimeline";
 import { MetricTrendCard } from "../components/MetricTrendCard";
 import { RemediationList } from "../components/RemediationList";
 import { ShapBarChart } from "../components/ShapBarChart";
+import { MONO_FONT } from "../theme";
 import type { CaseSummary, IncidentSnapshot } from "../types/api";
 
 interface IncidentDemoPageProps {
@@ -285,6 +293,11 @@ export function IncidentDemoPage({
               currentWindow={windowIndex}
               preferredService={corr?.root_cause_service || pred?.target_service}
             />
+            <IncidentTimeline
+              timeline={corr?.timeline ?? []}
+              rootCauseService={corr?.root_cause_service}
+              onInspectLogs={onInspectLogs}
+            />
           </Stack>
         </Grid>
 
@@ -298,6 +311,128 @@ export function IncidentDemoPage({
           </Stack>
         </Grid>
       </Grid>
+
+      {/* Live 5-Agent LLM Crew Investigation Panel */}
+      <CrewInvestigationPanel
+        caseId={caseId}
+        windowIndex={windowIndex}
+        onInspectLogs={onInspectLogs}
+      />
+
+      {/* Collapsible Live Multi-Agent Crew Trace (Roles, Tools, Evidence & Validation) */}
+      {snapshot && snapshot.agent_trace.length > 0 && (
+        <Accordion variant="outlined" sx={{ borderRadius: 2, "&:before": { display: "none" } }}>
+          <AccordionSummary expandIcon={<ExpandMoreIcon />}>
+            <Stack
+              direction={{ xs: "column", sm: "row" }}
+              spacing={1.25}
+              alignItems={{ xs: "flex-start", sm: "center" }}
+              justifyContent="space-between"
+              sx={{ width: "100%", pr: 1 }}
+            >
+              <Stack direction="row" spacing={1} alignItems="center">
+                <GroupsOutlinedIcon color="primary" fontSize="small" />
+                <Typography variant="subtitle2" fontWeight={700}>
+                  Multi-Agent Crew Execution Trace (5 Agents + SafetyValidator)
+                </Typography>
+                <Typography variant="caption" color="text.secondary">
+                  Roles · Tools · Evidence · Validation ({snapshot.total_latency_ms.toFixed(1)} ms)
+                </Typography>
+              </Stack>
+
+              <Stack direction="row" spacing={0.5} flexWrap="wrap" useFlexGap>
+                {snapshot.agent_trace.map((step) => (
+                  <Chip
+                    key={step.agent_name}
+                    size="small"
+                    variant={step.status === "skipped" ? "outlined" : "filled"}
+                    color={
+                      step.status === "ok"
+                        ? "success"
+                        : step.status === "skipped"
+                          ? "default"
+                          : "warning"
+                    }
+                    label={`${step.agent_name.split(":")[0]} (${step.status === "skipped" ? "skip" : `${step.latency_ms.toFixed(1)}ms`})`}
+                    sx={{ height: 20, fontSize: "0.68rem" }}
+                  />
+                ))}
+              </Stack>
+            </Stack>
+          </AccordionSummary>
+          <AccordionDetails>
+            <Grid container spacing={1.5}>
+              {snapshot.agent_trace.map((step) => (
+                <Grid key={step.agent_name} size={{ xs: 12, md: 6, lg: 4 }}>
+                  <Paper variant="outlined" sx={{ p: 1.5, height: "100%" }}>
+                    <Stack spacing={0.75}>
+                      <Stack direction="row" justifyContent="space-between" alignItems="center" gap={0.5}>
+                        <Typography variant="subtitle2" fontWeight={700} noWrap>
+                          {step.agent_name}
+                        </Typography>
+                        <Chip
+                          size="small"
+                          color={
+                            step.status === "ok"
+                              ? "success"
+                              : step.status === "skipped"
+                                ? "default"
+                                : "warning"
+                          }
+                          label={step.status === "skipped" ? "skipped" : `${step.latency_ms.toFixed(1)}ms`}
+                          sx={{ height: 20, fontSize: "0.68rem" }}
+                        />
+                      </Stack>
+                      {step.role && (
+                        <Typography variant="caption" color="primary.main" fontWeight={600}>
+                          Role: {step.role}
+                        </Typography>
+                      )}
+                      {step.llm_used && (
+                        <Typography variant="caption" color="text.secondary" sx={{ fontFamily: MONO_FONT, fontSize: "0.68rem" }}>
+                          Engine: {step.llm_used}
+                        </Typography>
+                      )}
+                      <Typography variant="caption" color="text.secondary">
+                        {step.summary}
+                      </Typography>
+                      {(step.evidence_produced?.length || 0) > 0 && (
+                        <Box>
+                          <Typography variant="caption" fontWeight={700} display="block">
+                            Evidence:
+                          </Typography>
+                          {step.evidence_produced!.slice(0, 3).map((ev) => (
+                            <Typography
+                              key={ev}
+                              variant="caption"
+                              display="block"
+                              sx={{ fontFamily: MONO_FONT, fontSize: "0.67rem", color: "text.secondary" }}
+                            >
+                              • {ev}
+                            </Typography>
+                          ))}
+                        </Box>
+                      )}
+                      {(step.validation_checks?.length || 0) > 0 && (
+                        <Box>
+                          <Typography variant="caption" fontWeight={700} color="success.main" display="block">
+                            Validation:
+                          </Typography>
+                          {step.validation_checks!.slice(0, 2).map((chk) => (
+                            <Typography key={chk} variant="caption" display="block" color="text.secondary">
+                              ✓ {chk}
+                            </Typography>
+                          ))}
+                        </Box>
+                      )}
+                    </Stack>
+                  </Paper>
+                </Grid>
+              ))}
+            </Grid>
+          </AccordionDetails>
+        </Accordion>
+      )}
     </Stack>
   );
 }
