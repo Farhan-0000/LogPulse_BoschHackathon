@@ -13,9 +13,9 @@
 - **Official Scope Exclusions:** Do **not** build a full monitoring suite (Dynatrace/Grafana integration), live production hooks, Kubernetes/multi-cluster setups, or anything impacting shared venue infrastructure.
 - **Dec 9 Whiteboard Defensibility:** Every teammate is interviewed individually the morning after Day 2. Every module, agent boundary, model choice, schema, and trade-off must be clean, modular, and explainable on paper—no opaque magic or unexplainable glue code.
 - **No Thin Wrappers or Slideware:** Official prompt and BGSW precedents explicitly prioritize a **working prototype over PowerPoint**. Ship live end-to-end execution, a **comparative baseline/ablation**, **quantitative metrics**, and **deterministic safety/validation guardrails**.
-- **Zero-Hardware / Software-in-the-Loop (SiL) Discipline:** Prove edge/gateway readiness via resource-capped Docker (`--cpus="1.0" --memory="512m"`), quantized inference (INT8 ONNX, pinned CPU threads), real attributed log dataset replay (organizer repo + HDFS/BGL/OpenStack; never `random.uniform()` noise), interactive fault/scenario injection, and an offline/air-gap mode.
-- **Offline & Venue Wi-Fi Resilience:** Campus Wi-Fi is unreliable under load. Cache weights, wheels, and log slices locally; provide local model/rule fallbacks when cloud APIs fail; keep demo execution 100% localhost-capable.
-- **Dataset & Weight Attribution:** Explicitly cite and attribute every public dataset (e.g., LogHub HDFS/BGL/OpenStack, organizer repo) and pretrained model in `README.md` and code headers.
+- **Zero-Hardware / Software-in-the-Loop (SiL) Discipline:** Prove edge/gateway readiness via resource-capped Docker (`--cpus="1.0" --memory="512m"`), lightweight CPU-pinned inference (`LightGBM` + `IsolationForest` + `Drain3` + Order-1 Markov, `<5 ms`/window), real attributed multi-domain datasets (`AIOpsArena/{single,complex}`, `LogHub` `OpenStack`/`BGL`/`Hadoop`/`HDFS_v1`; never `random.uniform()` noise), interactive fault/scenario playback, and an offline/air-gap mode.
+- **Offline & Venue Wi-Fi Resilience:** Campus Wi-Fi is unreliable under load. Cache weights, wheels, and processed Parquet/SQLite slices locally; use **Local Ollama ONLY** with an instant deterministic offline fallback (zero cloud LLM API keys required); keep demo execution 100% localhost-capable.
+- **Dataset & Weight Attribution:** Explicitly cite and attribute every public dataset (`LogHub` OpenStack/BGL/HDFS_v1/Hadoop, `AIOpsArena` single/complex) and open-source library (`Drain3`, `LightGBM`, `LangGraph`, `FastAPI`, `Material UI v6`, `ReactFlow`) in `README.md` and code headers.
 
 ---
 
@@ -32,15 +32,14 @@
 
 ---
 
-## 4. Preferred Modular Tech Stack
-No stack restrictions are stated in `BGSW.pdf`. Default to the simplest subset of this battle-tested stack that fits the Day-1 problem statement:
+## 4. Locked v2 Modular Tech Stack (`backend/` + `frontend/`)
+Do NOT modify legacy `src/` or `ui/` (kept only on `v1-backup` as reference). Build strictly under `backend/` and `frontend/`:
 
-- **Backend & APIs:** Python 3.11+, FastAPI (REST + WebSockets), Pydantic v2, standalone CLI evaluation scripts (`scripts/run_eval.py`). *(Use C++ / ROS / Tree-sitter AST only if explicitly required by an automotive/robotics/SE track.)*
-- **Edge AI, ML & Vision:** PyTorch / scikit-learn → exported to **ONNX Runtime** (INT8 quantized, `intra_op_num_threads=2`) or TFLite; OpenCV; ByteTrack (if tracking); SHAP / Grad-CAM for explainability.
-- **GenAI, Agents & Multimodal RAG:** LangGraph (stateful graph with a mandatory deterministic rule-based safety validator node), Hybrid Retrieval (BM25 + Qdrant/Chroma local vector store + reranker), layout-aware PDF/table extraction, cloud LLM API paired with a local model fallback.
-- **IIoT & SiL Simulation:** Local MQTT broker (Mosquitto/EMQX using ISA-95 Unified Namespace topics, e.g., `bosch/line1/asset01/telemetry`) or `asyncua` OPC UA; Python Virtual Asset Simulator + Interactive Fault Injector; optional laptop webcam/mic or smartphone sensor stream (Phyphox/Sensor Logger).
-- **Frontend / Demo UI:** React (Vite + TypeScript + Tailwind) or Streamlit—structured into 3 views: **Live Demo & Fault Injector**, **Edge Telemetry & Architecture**, and **Evaluation Metrics**.
-- **Infra & Reproducibility:** Docker & Docker Compose (explicit CPU/memory limits + `--network none` / air-gap simulation toggle).
+- **Backend, Storage & APIs:** Python 3.11+, stateless FastAPI REST (`backend/api/`), Pydantic v2 (`backend/schemas.py`), SQLite WAL (`data/processed/logpulse_v2.db`), zstd Parquet (`data/processed/v2/`), and explicit offline CLIs (`backend.ingest.cli`, `backend.ml.{splits,train,evaluate}`).
+- **Log Mining, ML & XAI:** `Drain3` template miner (`<BLK>`, `<TRACE>`, `<UUID>`, `<IP>`, `<HEX>`, `<NUM>`); 3-channel per-domain calibrated `AnomalyAgent` (past-only Median/MAD + silence, past-only excess `IsolationForest` + Benign-Burst Gate, Order-1 Markov + lifecycle duration); `NetworkX` trace-inferred + YAML causal RCA DAG; unified `LightGBM` (`LGBMClassifier`, native `NaN` handling) + exact native TreeSHAP (`pred_contrib=True`, `<1 ms`, zero `shap`/`numba`) + damped Holt linear trend TTF (`phi=0.85`).
+- **GenAI, Agents & Safety Guardrail:** Conditional `LangGraph StateGraph` orchestrator (`backend/agents/graph.py`), Hybrid BM25 + TF-IDF Cosine RRF runbooks (`data/runbooks/incident_playbooks_v2.yaml`), 4 read-only deterministic advisor tools, **Local Ollama ONLY** (`/api/chat`, `3.0s` timeout) → deterministic offline synthesizer fallback, and mandatory post-Advisor deterministic `SafetyValidator`.
+- **Frontend / Demo UI (`frontend/`):** React 18 + TypeScript + Vite + **Material UI (MUI v6)** (Light-first with Dark toggle), `@tanstack/react-query`, `@xyflow/react` + `@dagrejs/dagre` auto-layout, and `recharts` — structured into 3 focused tabs: **1. Incident Demo**, **2. Logs & AI Advisor**, **3. Benchmarks**.
+- **Infra & Reproducibility:** 2-stage Docker (`docker/Dockerfile.v2`, `docker/docker-compose.v2.yml`, `cpus: 1.0`, `mem_limit: 512m`, `AIR_GAP_MODE=true`) with `.dockerignore` excluding raw multi-GB logs/CSVs.
 
 ---
 
@@ -48,5 +47,5 @@ No stack restrictions are stated in `BGSW.pdf`. Default to the simplest subset o
 - **Vertical Slice First:** Connect `ingest/sim → inference/agent → safety check → API → UI` end-to-end on Day 1 before adding secondary features.
 - **Strict Boundaries & Typing:** Keep ingestion, core ML/agent logic, deterministic safety rules, API routes, and UI in separate modules. Use Python type hints + Pydantic models across all module boundaries (and strict TypeScript if using React).
 - **Config & Secrets Hygiene:** Load all configuration, thresholds, and API keys via `.env` (provide `.env.example`). Zero hardcoded secrets or machine-specific absolute paths.
-- **Built-In Instrumentation:** Measure and expose end-to-end latency (`p50`/`p95` in ms: ingest + preprocess + inference + safety check), memory/model size deltas (FP32 vs. INT8 where applicable), and SHA-256 model weight verification with safe fallback.
+- **Built-In Instrumentation:** Measure and expose end-to-end latency (`p50`/`p95` in ms + per-agent trace), live process RSS vs. `512 MB` container cap, safety clamp/block counts, and SHA-256 model weight verification (`models/v2/sha256sums.txt`) with safe analytical fallback.
 - **Graceful Degradation:** External API timeouts, malformed inputs, or simulated cloud disconnects must degrade cleanly to local fallbacks or safe-state alerts—never crash the demo loop.

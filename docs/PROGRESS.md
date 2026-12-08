@@ -5,18 +5,18 @@
 ---
 
 ## Current State
-- **Active Branch:** `v2-clean` — **ALL 6 PHASES COMPLETE, CONTAINERIZED & END-TO-END VERIFIED (DEMO READY)**.
+- **Active Branch:** `main` (synced with `v2-clean`) — **Initial Phases 1–6 + Audit Fixes Complete; Ready for Fresh 5-Domain Rebuild (Phases 1R → 2R → 3R)**.
 - **v1 Backup:** Full legacy `src/`, `ui/`, `scripts/`, `training/`, and v1 `tests/` remain safely on Git branch `v1-backup` (tag `v1-snapshot`).
-- **Complete LogPulse v2 System (`backend/` + `frontend/` + `docker/`):**
-  - **Phase 1 (`backend/ingest/*`):** Drain3 template miner, dense `(service, 1m)` grids with `heartbeat_missing`, OpenStack/HDFS entity sessions, trace edges, 5 validation scenarios, SQLite WAL (`data/processed/logpulse_v2.db`, 12 cases), zstd Parquet (`data/processed/v2/`).
-  - **Phase 2 (`backend/agents/{baseline,anomaly,correlation,predictor}.py`, `backend/ml/*`):** 3-channel calibrated `AnomalyAgent`, `NetworkX` `CorrelationAgent`, `LightGBM` + exact TreeSHAP (`pred_contrib=True`) + damped Holt TTF `PredictorAgent`, SHA-256 verified weights (`models/v2/sha256sums.txt`), and separated Real + LOSO benchmarks (`data/processed/v2/eval_unified.json`).
-  - **Phase 3 (`data/runbooks/incident_playbooks_v2.yaml`, `backend/agents/{advisor,safety,graph}.py`, `backend/telemetry/tracker.py`):** 10 v2 playbooks, Hybrid BM25+TF-IDF RRF `AdvisorAgent` + 4 read-only tools + Local Ollama/Offline cascade, mandatory deterministic `SafetyValidator`, conditional `LangGraph StateGraph`, `TelemetryTracker`.
-  - **Phase 4 (`backend/api/*`):** Stateless FastAPI REST API + `case_id` aliases + SPA mounting (`frontend/dist/`).
-  - **Phase 5 (`frontend/`):** Material Design 3 (`@mui/material` v6) 3-tab React + TypeScript dashboard (`1. Incident Demo`, `2. Logs & AI Advisor`, `3. Benchmarks`), `@xyflow/react` + `@dagrejs/dagre` causal graph, Recharts charts, clickable `Inspect Cited Logs` flow.
-  - **Phase 6 (`.dockerignore`, `docker/Dockerfile.v2`, `docker/docker-compose.v2.yml`, `tests/test_e2e_demo.py`, `README.md`, `TODO.md`):**
-    - Full v2 test suite: **33 / 33 passing** (`test_ingest.py`, `test_agents_ml.py`, `test_advisor_safety.py`, `test_api.py`, `test_e2e_demo.py`).
-    - Live localhost verification (`uvicorn` + compiled MUI SPA + `AIR_GAP_MODE=true`): all endpoints `200 OK`, `296.7 MB` RSS RAM, `38.2 ms` incident snapshot, `2.59 ms` offline advisor.
-    - 2-stage Docker edge container (`logpulse-v2:edge`, `cpus=1.0`, `mem_limit=512m`) built and verified.
+- **Fresh Raw Datasets Now On Disk (`data/raw_slices/` — old `HDFS_2k.log`, `BGL_2k.log`, and flat `AIOpsArena/Case-*` were intentionally removed by user):**
+  1. `data/raw_slices/AIOpsArena/single/{Case-1,Case-2}/` (`log/log.csv`, `metric/{container,istio}/*.csv`, `trace/trace.csv`, `groundtruth/groundtruth.json`)
+  2. `data/raw_slices/AIOpsArena/complex/{Case-1,Case-2}/` (same structure — multi-fault complex operational scenarios)
+  3. `data/raw_slices/BGL/BGL.log` (`708.8 MiB`, 4.75M lines — leading alert tag read ONLY in `splits.py`, NEVER in parsers/features)
+  4. `data/raw_slices/Hadoop/` (`55` `application_*/container_*.log` folders in Log4j format + `abnormal_label.txt` — labels read ONLY in `splits.py`)
+  5. `data/raw_slices/HDFS_v1/` (`HDFS.log` `1,578 MB` / 11.1M lines + `preprocessed/anomaly_label.csv` — labels read ONLY in `splits.py`)
+  6. `data/raw_slices/OpenStack/` (`openstack_normal1.log`, `openstack_normal2.log`, `openstack_abnormal.log`, `anomaly_labels.txt`)
+- **Existing Verified v2 Codebase (`backend/` + `frontend/` + `docker/`):**
+  - Full 5-agent + `SafetyValidator` `LangGraph` backend, stateless FastAPI REST API, Material UI v6 3-tab frontend (`frontend/dist/`), 2-stage Docker (`logpulse-v2:edge`, `208.6 MiB / 512 MiB` RAM), and `33/33` passing v2 tests are already built and verified (including all 3 post-audit fixes: gRPC/hpack `error_code` extraction, identifier-safe `TIMEOUT_OR_RESTART_RE`, and calibrated Channel 2 threshold).
+  - **Note:** Currently cached `data/processed/v2/`, `data/processed/logpulse_v2.db`, and `models/v2/` are from the **previous** dataset layout (`aiops_case1/2`, `hdfs_2k`, `bgl_2k`) and should be wiped cleanly at the start of **Phase 1R** for a fresh end-to-end ingestion, training, and evaluation run.
 
 ---
 
@@ -26,26 +26,30 @@
 - [x] Phase 3: 10 v2 runbooks, `AdvisorAgent`, deterministic `SafetyValidator`, conditional `LangGraph` orchestrator, `TelemetryTracker` (`tests/test_advisor_safety.py`: 4 passed).
 - [x] Phase 4: Stateless FastAPI REST API (`backend/api/*`) + `tests/test_api.py` (8 passed).
 - [x] Phase 5: Material UI v6 3-tab React + TypeScript dashboard (`frontend/` -> `frontend/dist/` built with 0 errors).
-- [x] Phase 6: `.dockerignore`, `docker/Dockerfile.v2`, `docker/docker-compose.v2.yml`, `tests/test_e2e_demo.py` (4 passed; **33/33 total passing**), `README.md` with full attributions & 3-minute demo script, live localhost verification, and live 1-CPU/512MB Docker container build & smoke test.
-- [x] Post-Audit Fixes: Fixed gRPC/hpack `error_code` extraction (`aiops_case1` ERROR coverage `0 -> 12,023/12,025`, `aiops_case2` `130 -> 7,752/7,883`), identifier-safe `TIMEOUT_OR_RESTART_RE` (`scenario_memory_leak_oom` warmup `timeout_or_restart_count` `100 -> 0`), and calibrated `AnomalyAgent` Channel 2 threshold (`scenario_benign_batch_burst` `0` anomalies across all 30 windows `w=0..29`; LOSO `F1` rose `0.864 -> 0.916`, AIOps Case-1 Real LightGBM `AUROC` rose `0.911 -> 0.922`; **33/33 tests passing**).
+- [x] Phase 6: `.dockerignore`, `docker/Dockerfile.v2`, `docker/docker-compose.v2.yml`, `tests/test_e2e_demo.py` (4 passed; **33/33 total passing**), `README.md`, live localhost + 1-CPU/512MB Docker verification (`208.6 MiB / 512 MiB`).
+- [x] Post-Audit Fixes: Fixed gRPC/hpack `error_code` extraction, identifier-safe `TIMEOUT_OR_RESTART_RE`, and calibrated `AnomalyAgent` Channel 2 threshold (LOSO `F1=0.916`, Case-1 Real LGBM `AUROC=0.922`).
+- [x] Replaced `data/raw_slices/` with the expanded 5-domain real dataset suite (`AIOpsArena/{single,complex}`, `BGL`, `Hadoop`, `HDFS_v1`, `OpenStack`) and synchronized `GEMINI.md` + `docs/PROGRESS.md` for a clean rebuild.
 
 ---
 
 ## Decisions Made
-- **3-Minute Recent-Incident Lookback in Conditional LangGraph Routing:** `_node_detect_anomaly` elevates to the full RCA/Predictor path when either the current window is elevated OR a confirmed anomaly occurred in the immediately preceding 3 windows, matching `CorrelationAgent`'s active lookback on real pod-failure traces (AIOpsArena Case-2 W172).
-- **Short Demo Aliases in `AppContext`:** Supported clean aliases (`cascading_db_pool`, `benign_batch_burst`, `aiopsarena_case1`, etc.) alongside canonical `scenario_*`/`aiops_*` IDs.
-- **Lean 2-Stage Docker Image (`libgomp1` + Workspace Lockfile Safe):** Excluded raw CSVs/logs and `node_modules` via `.dockerignore`, added `libgomp1` for LightGBM on `python:3.11-slim`, and copied pre-indexed `logpulse_v2.db` + `data/processed/v2/` + `models/v2/` + Stage 1 `frontend/dist/` for instant air-gapped startup under `1 CPU / 512 MB`.
+- **Per-Domain Unsupervised `AnomalyAgent` + Unified Multi-Domain `LightGBM`:** Each real domain (`aiops`, `openstack`, `bgl`, `hdfs`, `hadoop`, `scenarios`) calibrates its own `anomaly_<domain>.joblib` on its own clean baseline (preventing cross-domain distribution dilution), while `predictor_real_lgbm.joblib` trains across ALL real domains' `train` splits using native `NaN` split routing.
+- **Memory-Safe Streaming Ingest Required for Phase 1R:** `HDFS_v1/HDFS.log` (1.58 GB / 11.1M lines) and `BGL/BGL.log` (709 MB / 4.75M lines) MUST be streamed line-by-line into `(service, 1m)` aggregations, `entity_sessions.parquet`, and bounded SQLite samples (`logpulse_v2.db < 300 MB`), never materialized as 11M Pydantic objects in RAM.
+- **Zero Label Leakage:** Raw ground-truth files (`groundtruth.json`, `anomaly_labels.txt`, `anomaly_label.csv`, `abnormal_label.txt`, and BGL's leading alert column) are read strictly inside `backend/ml/splits.py` and `backend/ml/evaluate.py`.
 
 ---
 
 ## Known Issues / Notes
-- Deferred non-blocking polish ideas are tracked concisely in `TODO.md`.
+- Existing `data/processed/v2/`, `data/processed/logpulse_v2.db`, and `models/v2/` reflect the old raw layout (`aiops_case1/2`, `hdfs_2k`, `bgl_2k`); wipe them at the start of Phase 1R.
+- Note that the 3 post-audit fixes in `parsers.py`, `features.py`, and `anomaly.py` are already applied in the working tree — preserve them during Phase 1R–2R updates!
+- Deferred non-blocking polish ideas are tracked in `TODO.md`.
 
 ---
 
 ## Next Tasks
-1. **Rehearse the 3-Minute Live Demo Script** from `README.md` (`uvicorn backend.api.app:app --port 8000` or `docker compose -f docker/docker-compose.v2.yml up`) with Wi-Fi unplugged and capture a 60-second backup video.
-2. **Prepare Dec 9 Whiteboard Defense:** Review each of the 5 agent boundaries (`parsers.py`, `anomaly.py`, `correlation.py`, `predictor.py`, `advisor.py` + `safety.py`), Pydantic contracts, TreeSHAP (`pred_contrib=True`), damped Holt TTF, and the real vs. LOSO benchmark tables.
+1. **Run Phase 1R (Fresh 5-Domain Streaming Ingestion):** Clean old `data/processed/v2/`, `logpulse_v2.db`, `models/v2/`; add Hadoop Log4j parser & streaming BGL/HDFS_v1/Hadoop/AIOpsArena (`single`+`complex`) builders; smoke-test (`--smoke`), run `pytest tests/test_ingest.py`, and run full checkpointed `--all` (15 cases total).
+2. **Run Phase 2R (Multi-Domain Purged Splits, Training & Unified Benchmarks):** Build purged sidecar labels for all 5 real domains + 5 scenarios, train all 6 domain `AnomalyAgent`s + unified multi-domain `LightGBM`, verify `models/v2/sha256sums.txt`, and regenerate `data/processed/v2/eval_unified.json`.
+3. **Run Phase 3R (Orchestrator, API, UI Benchmarks & Docker Sync):** Wire new domain models/aliases/runbooks, render all real holdouts dynamically in `BenchmarksPage.tsx`, rebuild `frontend/dist/`, run full `pytest`, and rebuild/smoke-test the `1 CPU / 512 MB` Docker container.
 
 ---
 
@@ -61,4 +65,5 @@
 | `2026-12-08 01:18` | Completed & verified Phase 4 (`backend/api/*`, `tests/test_api.py` 8 passed, live `uvicorn` verified). | Agent (Phase 4) |
 | `2026-12-08 04:56` | Completed & verified Phase 5 (`frontend/` MUI v6 SPA; `npm install` + `tsc -b && vite build` passed with 0 errors). | Agent (Phase 5) |
 | `2026-12-08 05:05` | Completed & verified Phase 6 (`.dockerignore`, `docker/Dockerfile.v2`, `docker/docker-compose.v2.yml`, `tests/test_e2e_demo.py`, `README.md`, 33/33 tests passing, live localhost + 1-CPU/512MB Docker container verified). | Agent (Phase 6) |
-| `2026-12-08 09:19` | Verified and fixed all 3 audit caveats (`parsers.py` gRPC/hpack `error_code`, `features.py` identifier-safe `TIMEOUT_OR_RESTART_RE`, `anomaly.py` Channel 2 threshold); refreshed checkpoints, retrained SHA-256 models, updated `eval_unified.json` (LOSO `F1=0.916`, Case-1 Real LGBM `AUROC=0.922`), and verified 33/33 tests passing. | Agent (Audit Fixes) |
+| `2026-12-08 09:19` | Verified and fixed all 3 audit caveats (`parsers.py` gRPC/hpack `error_code`, `features.py` identifier-safe `TIMEOUT_OR_RESTART_RE`, `anomaly.py` Channel 2 threshold); verified 33/33 tests passing. | Agent (Audit Fixes) |
+| `2026-12-08 10:06` | Updated `GEMINI.md` to locked v2 stack and refreshed `docs/PROGRESS.md` with the new 5-domain `data/raw_slices/` layout (`AIOpsArena/{single,complex}`, `BGL`, `Hadoop`, `HDFS_v1`, `OpenStack`) ready for Phase 1R–3R rebuild in a fresh session. | Agent (Handoff Prep) |
