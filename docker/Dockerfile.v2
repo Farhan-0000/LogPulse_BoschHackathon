@@ -1,0 +1,50 @@
+# ==============================================================================
+# LogPulse v2 — Lean 2-Stage Edge Container (Target: --cpus="1.0" --memory="512m")
+# ==============================================================================
+
+# --- Stage 1: Build Material UI v6 Frontend ---
+FROM node:20-alpine AS frontend-builder
+WORKDIR /frontend
+COPY frontend/package.json ./
+COPY frontend/package-lock.json* ./
+RUN if [ -f package-lock.json ]; then npm ci; else npm install --no-audit --no-fund; fi
+COPY frontend/ ./
+RUN npm run build
+
+# --- Stage 2: Python 3.11 Slim Runtime ---
+FROM python:3.11-slim AS runtime
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    OMP_NUM_THREADS=1 \
+    OPENBLAS_NUM_THREADS=1 \
+    LOGPULSE_HOST=0.0.0.0 \
+    LOGPULSE_PORT=8000 \
+    AIR_GAP_MODE=true
+
+WORKDIR /app
+
+# libgomp1 is required by LightGBM on Debian slim
+RUN apt-get update && apt-get install -y --no-install-recommends libgomp1 \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY requirements.txt ./
+RUN pip install --no-cache-dir -r requirements.txt
+
+# Copy backend code, verified v2 model weights, cached v2 processed artifacts, topology & runbooks
+COPY backend/ ./backend/
+COPY models/v2/ ./models/v2/
+COPY data/processed/v2/ ./data/processed/v2/
+COPY data/processed/logpulse_v2.db ./data/processed/logpulse_v2.db
+COPY data/topology/ ./data/topology/
+COPY data/runbooks/ ./data/runbooks/
+
+# Copy compiled React SPA from Stage 1 (mounted automatically at `/` by FastAPI)
+COPY --from=frontend-builder /frontend/dist ./frontend/dist
+
+EXPOSE 8000
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=3)" || exit 1
+
+CMD ["uvicorn", "backend.api.app:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1"]

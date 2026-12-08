@@ -1,0 +1,24 @@
+services:
+  logpulse:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.v2
+    image: logpulse-v2:edge
+    container_name: logpulse-v2
+    ports:
+      - "8000:8000"
+    cpus: 1.0
+    mem_limit: 512m
+    memswap_limit: 512m
+    environment:
+      - LOGPULSE_HOST=0.0.0.0
+      - LOGPULSE_PORT=8000
+      - AIR_GAP_MODE=true
+      - OLLAMA_BASE_URL=http://host.docker.internal:11434
+      - OLLAMA_MODEL=qwen2.5:3b
+      - OLLAMA_TIMEOUT_SECONDS=3.0
+      - SAFETY_CONFIDENCE_CLAMP=0.75
+      - RESTART_COOLDOWN_MINUTES=10
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    restart: unless-stopped

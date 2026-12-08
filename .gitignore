@@ -27,15 +27,20 @@ ui/tsconfig.tsbuildinfo
 
 data/raw_slices/BGL/BGL.log
 data/raw_slices/AIOpsArena/
+data/raw_slices/HDFS_v1/
+data/raw_slices/Hadoop/
 data/processed/features/
 data/processed/splits/
 data/processed/training/
 data/processed/v2/
+data/processed/v2_smoke/
 data/processed/logpulse_v2.db*
+data/processed/logpulse_v2_smoke.db*
 data/processed/uploads/
 models/anomaly/
 models/v2/
+models/v2_smoke/
 frontend/node_modules/
 frontend/dist/
-frontend/tsconfig.tsbuildinfo
+*.tsbuildinfo
 

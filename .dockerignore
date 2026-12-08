@@ -1,0 +1,52 @@
+# Lean Docker build context for LogPulse v2
+# Keeps only: requirements.txt, backend/, frontend/, models/v2/,
+#             data/processed/v2/, data/processed/logpulse_v2.db,
+#             data/topology/, data/runbooks/
+
+.git/
+.gitignore
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+__pycache__/
+**/__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.env
+
+# Exclude legacy reference code & study assets
+src/
+ui/
+scripts/
+training/
+Linkden_learning/
+study papers/
+docs/
+
+# Exclude Node dependencies and build outputs (rebuilt cleanly in Stage 1)
+node_modules/
+frontend/node_modules/
+frontend/dist/
+
+# Exclude large raw datasets, CSVs, and legacy/smoke artifacts
+*.csv
+data/raw_slices/
+data/raw_slices/AIOpsArena/
+data/raw_slices/BGL/BGL.log
+data/raw_slices/OpenStack/openstack_normal*.log
+data/logpulse.db
+data/eval_results.json
+data/processed/v2_smoke/
+data/processed/logpulse_v2_smoke.db*
+data/processed/features/
+data/processed/splits/
+data/processed/training/
+data/processed/uploads/
+data/processed/*.json
+data/processed/*.csv
+models/anomaly/
+models/*.onnx
+models/sha256sums.txt
+models/v2_smoke/
+tests/

@@ -1,0 +1,180 @@
+# LogPulse v2 Grounded SRE & Cloud-Native Remediation Runbooks
+# Retrieved via Hybrid BM25 + TF-IDF Cosine Reciprocal Rank Fusion (RRF)
+runbooks:
+  - runbook_id: RB-DB-POOL-01
+    title: Connection Pool Exhaustion & Lock Contention Recovery
+    keywords:
+      - postgres-state-db
+      - connection pool exhausted
+      - deadlock
+      - timeout acquiring connection
+      - SQLSTATE
+      - cascading 503
+      - idle_in_transaction
+      - db_pool_exhaustion
+    action_type: flush_queue_or_pool
+    command_hint: "pg_terminate_backend(idle_in_tx > 60s) && pgbouncer RELOAD pool_size=120"
+    expected_impact: "Clears stalled transactions on postgres-state-db and restores downstream nova-compute/api-gateway latency within 2-4 min without dropping active writes."
+    estimated_recovery_min: 3
+    base_confidence: 0.89
+
+  - runbook_id: RB-MEM-OOM-02
+    title: Monotonic Heap / Memory Leak Pre-OOM Drain & Rolling Restart
+    keywords:
+      - nova-compute
+      - telemetry-ingest
+      - memory saturation
+      - memory_leak_oom
+      - OOM
+      - heap allocation
+      - GC pause
+      - RSS creep
+      - mem_mean_pct
+    action_type: graceful_restart
+    command_hint: "drain-worker --grace-period=45s && systemctl reload-or-restart telemetry-ingest"
+    expected_impact: "Drains in-flight worker tasks before Linux OOM-killer terminates the process abruptly; reclaims leaked RSS memory cleanly."
+    estimated_recovery_min: 4
+    base_confidence: 0.86
+
+  - runbook_id: RB-CPU-THROTTLE-03
+    title: Container CPU CFS Throttling & Hot-Pod Horizontal Scale-Out
+    keywords:
+      - cpu_throttled_ratio
+      - cpu_mean_pct
+      - cpu saturation
+      - CFS throttled
+      - paymentservice
+      - high cpu
+      - cpu quota
+      - metric_drift
+    action_type: scale_replicas
+    command_hint: "scale-deployment --service=<target_service> --replicas=+2 --cpu-limit=1500m"
+    expected_impact: "Distributes hot CPU load across additional stateless replicas and eliminates CFS quota throttling spikes."
+    estimated_recovery_min: 3
+    base_confidence: 0.85
+
+  - runbook_id: RB-HDFS-IO-04
+    title: Escalating Storage / Block I/O Error Storm Quarantine & Scale-Out
+    keywords:
+      - HDFS
+      - hdfs-datanode
+      - hdfs-namenode
+      - PacketResponder
+      - IOException
+      - block_id
+      - error_spike
+      - cascading_error_storm
+      - write pipeline failed
+      - retry storm
+    action_type: cordon_and_drain
+    command_hint: "cordon degraded-datanode && scale stateless-ingest-replicas +2"
+    expected_impact: "Isolates failing storage worker and redistributes block write pipelines before retry storms saturate upstream queues."
+    estimated_recovery_min: 5
+    base_confidence: 0.84
+
+  - runbook_id: RB-LATENCY-CB-05
+    title: Upstream Latency Degradation Circuit-Breaker & Stale-Cache Fallback
+    keywords:
+      - latency_drift
+      - latency_saturation
+      - latency_spike
+      - response time spike
+      - gateway timeout
+      - SLA breach
+      - redis-session-cache
+      - auth-keycloak
+      - api-gateway
+      - p95_latency_ms
+      - HTTP_504
+    action_type: trip_circuit_breaker
+    command_hint: "envoy-ctl circuit-breaker --upstream=<target_service> --timeout=800ms --enable-stale-cache"
+    expected_impact: "Caps tail p95 latency propagation at api-gateway and sheds retry pressure on degraded cache/auth upstreams."
+    estimated_recovery_min: 2
+    base_confidence: 0.87
+
+  - runbook_id: RB-POD-SILENCE-06
+    title: Crashed Pod / Heartbeat Silence Cordon & Replacement Scheduling
+    keywords:
+      - heartbeat_silence
+      - pod_heartbeat_silence
+      - heartbeat_missing
+      - consecutive_silent_mins
+      - pod-failure
+      - crashloop
+      - currencyservice
+      - cartservice
+      - silent pod
+      - evicted
+    action_type: cordon_and_drain
+    command_hint: "cordon-unhealthy-pod --service=<target_service> && reschedule-replica --verify-readiness"
+    expected_impact: "Removes silent/crashed pod endpoints from service mesh routing and brings up a clean healthy replica."
+    estimated_recovery_min: 3
+    base_confidence: 0.88
+
+  - runbook_id: RB-NET-LOSS-07
+    title: Network Packet Loss & Mesh Retry Backoff Mitigation
+    keywords:
+      - packet loss
+      - loss
+      - frontend
+      - istio_error_rate
+      - connection reset
+      - broken pipe
+      - gRPC unavailable
+      - network degradation
+      - HTTP_502
+    action_type: trip_circuit_breaker
+    command_hint: "istio-ctl outlier-detection --service=<target_service> --consecutive-5xx=3 --base-ejection=60s"
+    expected_impact: "Ejects packet-dropping mesh endpoints and enables bounded exponential backoff to halt cascading gRPC failures."
+    estimated_recovery_min: 3
+    base_confidence: 0.82
+
+  - runbook_id: RB-VM-STALL-08
+    title: OpenStack Nova VM Lifecycle Stall & Compute Host Reschedule
+    keywords:
+      - nova-compute
+      - nova-api
+      - nova-scheduler
+      - entity_sequence_anomaly
+      - sequence_anomaly
+      - instance
+      - VM stall
+      - slow spawn
+      - libvirt
+      - duration_sec
+    action_type: graceful_restart
+    command_hint: "nova-manage reset-stuck-instance --drain-compute-worker --reschedule"
+    expected_impact: "Clears stalled Nova VM spawn/teardown state transitions and reschedules impacted instances to healthy compute hosts."
+    estimated_recovery_min: 5
+    base_confidence: 0.81
+
+  - runbook_id: RB-ROLLBACK-09
+    title: Post-Deploy Rare Exception Burst Canary Rollback
+    keywords:
+      - unseen_template_count
+      - rare_template_burst
+      - KeyError
+      - NullPointerException
+      - schema mismatch
+      - repeated crash loop
+      - canary regression
+    action_type: rollback_version
+    command_hint: "release-ctl rollback --service=<target_service> --to-last-stable --verify-health"
+    expected_impact: "Reverts faulty release artifact introducing novel exception templates while preserving stateful storage."
+    estimated_recovery_min: 6
+    base_confidence: 0.74
+
+  - runbook_id: RB-BENIGN-10
+    title: Scheduled Batch / Benign Traffic Burst — Observe Without Action
+    keywords:
+      - benign_spike_suppressed
+      - benign_batch_burst
+      - scheduled batch
+      - normal template entropy
+      - high throughput healthy error ratio
+      - nominal
+    action_type: inspect_only
+    command_hint: "no-op (continue passive telemetry observation)"
+    expected_impact: "Prevents unnecessary restarts or alert fatigue during normal high-throughput batch workloads."
+    estimated_recovery_min: 1
+    base_confidence: 0.94
