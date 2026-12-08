@@ -123,6 +123,18 @@ export interface TimelineEvent {
   log_ids: string[];
 }
 
+export interface RcaCandidate {
+  service: string;
+  total: number;
+  onset_bonus: number;
+  propagation_bonus: number;
+  tier_bonus: number;
+  severity_bonus: number;
+  upstream_penalty: number;
+  first_onset_window: number | null;
+  reasons: string[];
+}
+
 export interface CorrelationResult {
   root_cause_service: string | null;
   root_cause_confidence: number;
@@ -131,6 +143,7 @@ export interface CorrelationResult {
   nodes: ServiceNodeHealth[];
   causal_edges: CausalEdge[];
   timeline: TimelineEvent[];
+  rca_candidates?: RcaCandidate[];
   summary: string;
 }
 

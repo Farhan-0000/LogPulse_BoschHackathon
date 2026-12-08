@@ -19,6 +19,7 @@ import PauseIcon from "@mui/icons-material/Pause";
 import PlayArrowIcon from "@mui/icons-material/PlayArrow";
 import SkipNextIcon from "@mui/icons-material/SkipNext";
 import { CausalGraph } from "../components/CausalGraph";
+import { CorrelationInsights } from "../components/CorrelationInsights";
 import { MetricTrendCard } from "../components/MetricTrendCard";
 import { RemediationList } from "../components/RemediationList";
 import { ShapBarChart } from "../components/ShapBarChart";
@@ -245,7 +246,7 @@ export function IncidentDemoPage({
             )}
             <Typography variant="caption" color="text.secondary" sx={{ mt: 0.75, display: "block" }}>
               {corr?.root_cause_service
-                ? `${corr.affected_services.length} service(s) affected · ${Math.round(corr.root_cause_confidence * 100)}% conf.`
+                ? `${corr.affected_services.length} service(s) affected · ${Math.round(corr.root_cause_confidence * 100)}% heuristic conf.`
                 : `All ${snapshot?.windows.length ?? 0} services healthy`}
             </Typography>
           </Paper>
@@ -280,6 +281,7 @@ export function IncidentDemoPage({
         <Grid size={{ xs: 12, lg: 7 }}>
           <Stack spacing={2.5}>
             <CausalGraph correlation={corr} />
+            <CorrelationInsights correlation={corr} onInspectLogs={onInspectLogs} />
             <MetricTrendCard
               caseId={caseId}
               currentWindow={windowIndex}

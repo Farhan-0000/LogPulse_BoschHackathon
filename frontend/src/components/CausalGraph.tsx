@@ -16,7 +16,7 @@ import { Box, Chip, Paper, Stack, Typography, useTheme } from "@mui/material";
 import type { CorrelationResult, ServiceNodeHealth } from "../types/api";
 
 const NODE_WIDTH = 200;
-const NODE_HEIGHT = 86;
+const NODE_HEIGHT = 100;
 
 type ServiceNodeData = {
   health: ServiceNodeHealth;
@@ -85,6 +85,15 @@ function ServiceCardNode({ data }: NodeProps<Node<ServiceNodeData>>) {
         <Typography variant="caption" color="text.secondary" noWrap>
           Err {(h.error_rate * 100).toFixed(1)}%
           {h.p95_latency_ms !== null ? ` · p95 ${h.p95_latency_ms.toFixed(0)}ms` : ""}
+        </Typography>
+        <Typography
+          variant="caption"
+          color="text.secondary"
+          noWrap
+          title={`${h.environment} · ${h.version}`}
+          sx={{ fontSize: "0.66rem" }}
+        >
+          {h.environment} · {h.version}
         </Typography>
       </Stack>
       <Handle type="source" position={Position.Right} style={{ opacity: 0.6 }} />
@@ -185,7 +194,7 @@ export function CausalGraph({ correlation }: CausalGraphProps) {
           <Chip
             size="small"
             color="error"
-            label={`Root Cause: ${correlation.root_cause_service} (${Math.round(correlation.root_cause_confidence * 100)}%)`}
+            label={`Root cause: ${correlation.root_cause_service} · heuristic conf. ${Math.round(correlation.root_cause_confidence * 100)}%`}
           />
         )}
       </Stack>

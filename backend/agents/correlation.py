@@ -19,6 +19,7 @@ from backend.schemas import (
     CausalEdge,
     CorrelationResult,
     NormalizedLogEvent,
+    RcaCandidate,
     ServiceNodeHealth,
     SeverityLevel,
     TimelineEvent,
@@ -102,13 +103,16 @@ class CorrelationAgent:
             for up in meta.get("upstream", []) or []:
                 if up in service_set and up != svc:
                     if g.has_edge(up, svc):
-                        g[up][svc]["edge_source"] = "hybrid"
+                        # "hybrid" = confirmed by BOTH a trace and the YAML (not just declared twice in the YAML)
+                        if g[up][svc].get("edge_source") == "trace":
+                            g[up][svc]["edge_source"] = "hybrid"
                     else:
                         g.add_edge(up, svc, weight=1.0, call_count=0, error_count=0, edge_source="topology")
             for down in meta.get("downstream", []) or []:
                 if down in service_set and down != svc:
                     if g.has_edge(svc, down):
-                        g[svc][down]["edge_source"] = "hybrid"
+                        if g[svc][down].get("edge_source") == "trace":
+                            g[svc][down]["edge_source"] = "hybrid"
                     else:
                         g.add_edge(svc, down, weight=1.0, call_count=0, error_count=0, edge_source="topology")
 
@@ -236,6 +240,9 @@ class CorrelationAgent:
         root_cause: str | None = None
         root_conf = 0.0
         rca_scores: dict[str, float] = {}
+        rca_parts: dict[str, dict[str, float]] = {}
+        rca_reasons: dict[str, list[str]] = {}
+        rca_candidates: list[RcaCandidate] = []
 
         if active_anomalous:
             min_onset = min(first_onset.get(s, current_window_index) for s in active_anomalous)
@@ -266,6 +273,26 @@ class CorrelationAgent:
                 severity_bonus = 2.4 * peak_score.get(svc, 0.0)
 
                 rca_scores[svc] = round(onset_bonus + out_prop_bonus + tier_bonus + severity_bonus - in_penalty, 4)
+                rca_parts[svc] = {
+                    "onset_bonus": round(onset_bonus, 4),
+                    "propagation_bonus": round(out_prop_bonus, 4),
+                    "tier_bonus": round(tier_bonus, 4),
+                    "severity_bonus": round(severity_bonus, 4),
+                    "upstream_penalty": round(in_penalty, 4),
+                }
+                reasons: list[str] = []
+                if onset == min_onset:
+                    reasons.append(f"first to fail (window {onset})")
+                else:
+                    reasons.append(f"failed {onset - min_onset} min after the earliest service")
+                if affected_desc:
+                    reasons.append(f"{len(affected_desc)} downstream service(s) failed after it")
+                if anom_preds:
+                    reasons.append(f"likely a victim: {', '.join(sorted(anom_preds))} failed first")
+                if tier <= 1:
+                    reasons.append(f"tier-{tier} (critical) service")
+                reasons.append(f"peak anomaly score {peak_score.get(svc, 0.0):.2f}")
+                rca_reasons[svc] = reasons
 
             ranked = sorted(rca_scores.items(), key=lambda kv: (-kv[1], first_onset.get(kv[0], 999999), kv[0]))
             root_cause = ranked[0][0]
@@ -273,6 +300,16 @@ class CorrelationAgent:
             second_score = ranked[1][1] if len(ranked) > 1 else 0.0
             margin = max(0.0, top_score - second_score)
             root_conf = round(min(0.98, max(0.55, 0.65 + 0.12 * margin + 0.15 * peak_score.get(root_cause, 0.0))), 3)
+            rca_candidates = [
+                RcaCandidate(
+                    service=svc_name,
+                    total=score_val,
+                    first_onset_window=first_onset.get(svc_name),
+                    reasons=rca_reasons.get(svc_name, []),
+                    **rca_parts[svc_name],
+                )
+                for svc_name, score_val in ranked[:3]
+            ]
 
         # Order affected services starting from root cause outward via BFS on causal graph
         affected_ordered: list[str] = []
@@ -439,5 +476,6 @@ class CorrelationAgent:
             nodes=nodes,
             causal_edges=causal_edges,
             timeline=timeline,
+            rca_candidates=rca_candidates,
             summary=summary,
         )

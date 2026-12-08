@@ -123,6 +123,20 @@ class TimelineEvent(BaseModel):
     log_ids: list[str] = Field(default_factory=list)
 
 
+class RcaCandidate(BaseModel):
+    """One ranked root-cause candidate with its per-rule score contributions (explainable RCA)."""
+
+    service: str
+    total: float
+    onset_bonus: float = 0.0
+    propagation_bonus: float = 0.0
+    tier_bonus: float = 0.0
+    severity_bonus: float = 0.0
+    upstream_penalty: float = 0.0
+    first_onset_window: int | None = None
+    reasons: list[str] = Field(default_factory=list)
+
+
 class CorrelationResult(BaseModel):
     """Cross-service RCA graph and timeline output from Agent 3 (CorrelationAgent)."""
 
@@ -133,6 +147,7 @@ class CorrelationResult(BaseModel):
     nodes: list[ServiceNodeHealth] = Field(default_factory=list)
     causal_edges: list[CausalEdge] = Field(default_factory=list)
     timeline: list[TimelineEvent] = Field(default_factory=list)
+    rca_candidates: list[RcaCandidate] = Field(default_factory=list)
     summary: str = ""
 
 
